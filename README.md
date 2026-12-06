@@ -3,10 +3,15 @@
 <div align="center">
   <img src="assets/icon.svg" width="256" alt="Warp Command Runner — terminal prompt and Warp glyph">
 
-  [![Licence](https://img.shields.io/github/license/M-Pineapple/warp-command-runner?label=Licence)](LICENSE)
-  [![Swift](https://img.shields.io/badge/Swift-macOS-F05138?logo=swift&logoColor=white)](https://www.swift.org)
-  [![Stars](https://img.shields.io/github/stars/M-Pineapple/warp-command-runner)](https://github.com/M-Pineapple/warp-command-runner/stargazers)
+  [![Release](https://img.shields.io/github/v/release/M-Pineapple/warp-command-runner)](https://github.com/M-Pineapple/warp-command-runner/releases/latest)
   [![M-Pineapple/warp-command-runner MCP server](https://glama.ai/mcp/servers/M-Pineapple/warp-command-runner/badges/score.svg)](https://glama.ai/mcp/servers/M-Pineapple/warp-command-runner)
+  [![CI](https://img.shields.io/github/actions/workflow/status/M-Pineapple/warp-command-runner/ci.yml?label=CI)](https://github.com/M-Pineapple/warp-command-runner/actions/workflows/ci.yml)
+  [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)](https://developer.apple.com/macos/)
+  [![Swift](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](https://www.swift.org)
+  [![Swift](https://img.shields.io/badge/Swift-macOS-F05138?logo=swift&logoColor=white)](https://www.swift.org)
+  [![Licence](https://img.shields.io/github/license/M-Pineapple/warp-command-runner?label=Licence)](LICENSE)
+  [![Stars](https://img.shields.io/github/stars/M-Pineapple/warp-command-runner)](https://github.com/M-Pineapple/warp-command-runner/stargazers)
+  [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/M-Pineapple/warp-command-runner)
 </div>
 
 <img src="assets/demo.gif" alt="warp-command-runner printing version 8.0.0 and its help" width="720"/>
