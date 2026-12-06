@@ -12,6 +12,7 @@
   [![Licence](https://img.shields.io/github/license/M-Pineapple/warp-command-runner?label=Licence)](LICENSE)
   [![Stars](https://img.shields.io/github/stars/M-Pineapple/warp-command-runner)](https://github.com/M-Pineapple/warp-command-runner/stargazers)
   [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/M-Pineapple/warp-command-runner)
+  [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/mpineapple)
 </div>
 
 <img src="assets/demo.gif" alt="warp-command-runner printing version 8.0.0 and its help" width="720"/>
