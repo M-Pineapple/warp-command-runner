@@ -11,7 +11,7 @@
   [![Swift](https://img.shields.io/badge/Swift-macOS-F05138?logo=swift&logoColor=white)](https://www.swift.org)
   [![Licence](https://img.shields.io/github/license/M-Pineapple/warp-command-runner?label=Licence)](LICENSE)
   [![Stars](https://img.shields.io/github/stars/M-Pineapple/warp-command-runner)](https://github.com/M-Pineapple/warp-command-runner/stargazers)
-  [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/M-Pineapple/warp-command-runner)
+  [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue)](https://deepwiki.com/M-Pineapple/warp-command-runner)
   [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/mpineapple)
 </div>
 
