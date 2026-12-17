@@ -164,8 +164,24 @@ func handleSelfCheck(params: CallTool.Parameters, logger: Logger) async -> CallT
     if dbCheck.status == "⚠️" { warnings += 1 }
     if dbCheck.status == "❌" { errors += 1 }
     
-    // 3. Terminal Check
-    let terminalCheck = await checkTerminalAvailability()
+    // 3. Execution Mode & Terminal Check
+    let activeMode: ExecutionMode?
+    do {
+        let resolved = try configManager.current.resolveExecutionMode()
+        activeMode = resolved
+        checks.append((
+            "Execution Mode",
+            "✅",
+            resolved == .headless
+                ? "headless (zero-TCC direct subprocess; pass execution_mode='terminal' for visible Warp tab)"
+                : "terminal (visible tab routing via AppleScript)"
+        ))
+    } catch {
+        activeMode = nil
+        checks.append(("Execution Mode", "❌", error.localizedDescription))
+        errors += 1
+    }
+    let terminalCheck = await checkTerminalAvailability(required: activeMode == .terminal)
     checks.append(("Terminal", terminalCheck.status, terminalCheck.detail))
     if terminalCheck.status == "⚠️" { warnings += 1 }
     if terminalCheck.status == "❌" { errors += 1 }
@@ -242,7 +258,7 @@ private func checkDatabaseHealth() -> (status: String, detail: String) {
 }
 
 /// Check if preferred terminal is available
-private func checkTerminalAvailability() async -> (status: String, detail: String) {
+private func checkTerminalAvailability(required: Bool = true) async -> (status: String, detail: String) {
     let preferredTerminal = TerminalConfig.getPreferredTerminal()
     
     // Match the running process by app path rather than process name. Warp's
@@ -251,6 +267,7 @@ private func checkTerminalAvailability() async -> (status: String, detail: Strin
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
     process.arguments = ["-f", "\(preferredTerminal.rawValue).app"]
+    process.standardInput = FileHandle.nullDevice
 
     let pipe = Pipe()
     process.standardOutput = pipe
@@ -262,10 +279,15 @@ private func checkTerminalAvailability() async -> (status: String, detail: Strin
 
         if process.terminationStatus == 0 {
             return ("✅", "\(preferredTerminal.rawValue) detected and running")
+        } else if !required {
+            return ("✅", "\(preferredTerminal.rawValue) not running (not required in headless mode)")
         } else {
             return ("⚠️", "\(preferredTerminal.rawValue) not running (commands may fail)")
         }
     } catch {
+        if !required {
+            return ("✅", "Terminal check skipped (not required in headless mode)")
+        }
         return ("⚠️", "Cannot detect terminal status")
     }
 }

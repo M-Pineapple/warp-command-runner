@@ -13,6 +13,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -80,13 +81,21 @@ def main() -> int:
         return 1
 
     port = pick_port()
-    proc = subprocess.Popen(
-        [binary, "--http", "--http-port", str(port)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="wcr-http-test-") as wcr_home:
+        env = dict(os.environ)
+        env["WCR_HOME"] = wcr_home
+        proc = subprocess.Popen(
+            [binary, "--http", "--http-port", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        return _run_smoke(proc, port)
+
+
+def _run_smoke(proc: subprocess.Popen[str], port: int) -> int:
     stderr_lines: list[str] = []
 
     def pump_stderr() -> None:

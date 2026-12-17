@@ -10,8 +10,32 @@ func handleExecuteWithAutoRetrieveEnhanced(params: CallTool.Parameters, logger: 
         throw MCPError.invalidParams("Missing or invalid 'command' parameter")
     }
     
+    var executionModeArg: String?
+    if let rawMode = arguments["execution_mode"] {
+        guard case .string(let modeString) = rawMode else {
+            return CallTool.Result(
+                content: [.text("Invalid 'execution_mode' parameter: expected string ('headless' or 'terminal').")],
+                isError: true
+            )
+        }
+        executionModeArg = modeString
+    }
+    let resolvedMode: ExecutionMode
+    do {
+        resolvedMode = try config.resolveExecutionMode(argument: executionModeArg)
+    } catch {
+        return CallTool.Result(content: [.text(error.localizedDescription)], isError: true)
+    }
+
     // First, execute the command using the stable version
     let executeResult = try await handleExecuteCommandV2NoMonitoring(params: params, logger: logger, config: config)
+
+    // Short-circuit immediately on validation/security/timeout errors, or in
+    // headless mode where output was already captured synchronously (avoiding
+    // fragile regex parsing when commandString contains "Command ID: ...").
+    if executeResult.isError == true || resolvedMode == .headless {
+        return executeResult
+    }
     
     // Extract command ID from the result text
     var resultText = ""

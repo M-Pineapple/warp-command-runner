@@ -5,13 +5,12 @@ import MCP
 /// macOS so every host sees one surface. Tools that need macOS answer with a
 /// clear error there instead of failing part-way through.
 enum PlatformSupport {
-    /// Tools that drive Warp or another macOS terminal through AppleScript or
-    /// deeplinks, or use the pasteboard or file-system events.
+    /// Tools that unconditionally require macOS (AppleScript tab/session control,
+    /// Warp deeplinks, pasteboard, or file-system events). Shell execution tools
+    /// (`execute_command`, `execute_with_auto_retrieve`, `execute_with_streaming`,
+    /// `run_template`) work on Linux in default headless mode and refuse only
+    /// `execution_mode: "terminal"`.
     static let macOSOnlyToolNames: Set<String> = [
-        "execute_command",
-        "execute_with_auto_retrieve",
-        "execute_with_streaming",
-        "run_template",
         "send_to_session",
         "open_terminal_tab",
         "focus_warp_session",
@@ -31,7 +30,7 @@ enum PlatformSupport {
     static func needsMacOSMessage(for tool: String) -> String {
         """
         \(tool) needs macOS. It uses AppleScript, Warp deeplinks, the pasteboard or file-system events, which are not available in this Linux build.
-        execute_pipeline, execute_and_parse, ssh_execute and the history, template and analysis tools work here.
+        execute_command, execute_with_auto_retrieve, execute_with_streaming and run_template (in headless mode), execute_pipeline, execute_and_parse, ssh_execute and the history, template and analysis tools work here.
         """
     }
 

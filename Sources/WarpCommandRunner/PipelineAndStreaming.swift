@@ -312,6 +312,17 @@ private func formatPipelineResult(results: [PipelineStepResult], totalDuration: 
 
 // MARK: - Output Streaming Mode
 
+/// Parse an integer exit code from `path`, returning `nil` if the file does not
+/// exist yet, is still empty, or contains non-integer bytes.
+private func readExitCode(at path: String) -> Int32? {
+    guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+        return nil
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    return Int32(trimmed)
+}
+
 /// Execute with streaming output updates
 func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, config: Configuration) async throws -> CallTool.Result {
     guard let arguments = params.arguments,
@@ -325,17 +336,59 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     
     var workingDirectory: String? = nil
     if let dir = arguments["working_directory"],
-       case .string(let dirString) = dir {
-        workingDirectory = dirString
+       case .string(let dirString) = dir,
+       !dirString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        workingDirectory = (dirString as NSString).expandingTildeInPath
+    }
+
+    var executionModeArg: String? = nil
+    if let rawMode = arguments["execution_mode"] {
+        guard case .string(let modeString) = rawMode else {
+            return CallTool.Result(
+                content: [.text("Invalid 'execution_mode' parameter: expected string ('headless' or 'terminal').")],
+                isError: true
+            )
+        }
+        executionModeArg = modeString
+    }
+
+    let executionMode: ExecutionMode
+    do {
+        executionMode = try config.resolveExecutionMode(argument: executionModeArg)
+    } catch {
+        return CallTool.Result(
+            content: [.text(error.localizedDescription)],
+            isError: true
+        )
+    }
+
+    if executionMode == .terminal, !PlatformSupport.isMacOS {
+        return CallTool.Result(
+            content: [.text(PlatformSupport.needsMacOSMessage(for: params.name))],
+            isError: true
+        )
+    }
+
+    // Interactive command detection (parity with execute_command).
+    let interactivityCheck = InteractiveCommandDetector.analyse(commandString)
+    if interactivityCheck.level == .interactive {
+        logger.warning("Blocked interactive streaming command: \(commandString)")
+        return CallTool.Result(
+            content: [.text(InteractiveCommandDetector.formatWarning(interactivityCheck))],
+            isError: true
+        )
+    }
+    if interactivityCheck.level == .cautious {
+        logger.info("Cautious streaming command detected: \(commandString) — \(interactivityCheck.explanation)")
     }
     
     // Get update interval (default 2 seconds) — accepts JSON numbers and strings
-    let updateInterval: Int = intArgument(arguments["update_interval"]) ?? 2
+    let updateInterval: Int = max(intArgument(arguments["update_interval"]) ?? 2, 1)
 
     // Get max duration (default 120 seconds) — accepts JSON numbers and strings
-    let maxDuration: Int = intArgument(arguments["max_duration"]) ?? 120
+    let maxDuration: Int = max(intArgument(arguments["max_duration"]) ?? 120, 1)
     
-    let streamFull = workingDirectory.map { "cd \"\($0)\" && \(commandString)" } ?? commandString
+    let streamFull = workingDirectory.map { "cd \"\(escapeForDoubleQuotedShell($0))\" && \(commandString)" } ?? commandString
     if config.isCommandBlocked(commandString) || config.isCommandBlocked(streamFull) {
         logger.warning("Blocked streaming command: \(commandString)")
         return CallTool.Result(
@@ -344,7 +397,24 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
         )
     }
 
-    logger.info("Starting streaming execution: \(commandString)")
+    if commandString.count > config.security.maxCommandLength {
+        return CallTool.Result(
+            content: [.text("📏 Command too long. Maximum length: \(config.security.maxCommandLength) characters.")],
+            isError: true
+        )
+    }
+
+    if executionMode == .headless, let dir = workingDirectory {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else {
+            return CallTool.Result(
+                content: [.text("❌ Working directory does not exist or is not a directory: \(dir)")],
+                isError: true
+            )
+        }
+    }
+
+    logger.info("Starting streaming execution (\(executionMode.rawValue)): \(commandString)")
     logger.info("Update interval: \(updateInterval)s, Max duration: \(maxDuration)s")
     
     // Create unique output file for this execution
@@ -361,17 +431,21 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     // Wrap command to capture output progressively
     // BUGFIX v4.0.1: Use pipefail and PIPESTATUS to capture the actual command's exit code,
     // not the while loop's exit code (which was always 0). Credit: Warp AI audit.
+    let escapedOutputFile = escapeForDoubleQuotedShell(outputFile)
+    let escapedExitCodeFile = escapeForDoubleQuotedShell(exitCodeFile)
+    let exitCodeTmpFile = "\(exitCodeFile).tmp"
+    let escapedExitCodeTmpFile = escapeForDoubleQuotedShell(exitCodeTmpFile)
     let wrappedCommand = """
     set -o pipefail
     (\(fullCommand)) 2>&1 | while IFS= read -r line; do
-        echo "$line" >> "\(outputFile)"
+        echo "$line" >> "\(escapedOutputFile)"
         echo "$line"
     done
-    echo "${PIPESTATUS[0]}" > "\(exitCodeFile)"
+    echo "${PIPESTATUS[0]}" > "\(escapedExitCodeTmpFile)" && mv -f "\(escapedExitCodeTmpFile)" "\(escapedExitCodeFile)"
     """
     
-    // Start the command in background using terminal
-    let preferredTerminal = config.getPreferredTerminal() ?? TerminalConfig.getPreferredTerminal()
+    // Start the command either directly (headless zero-TCC in its own process group)
+    // or in a visible terminal via AppleScript
     let scriptContent = """
     #!/bin/bash
     umask 077
@@ -381,17 +455,41 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     let tempScript = TempFiles.streamScriptPath(commandId: commandId)
     try scriptContent.write(toFile: tempScript, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: TempFiles.scriptPOSIXPermissions], ofItemAtPath: tempScript)
+
+    var headlessGroup: ProcessGroupHandle? = nil
+    defer {
+        // Always terminate any lingering process group (e.g. on Task cancellation)
+        // before removing temp files so no orphan child can recreate outputFile.
+        if let group = headlessGroup, group.isRunning {
+            group.terminateGroup()
+        }
+        try? FileManager.default.removeItem(atPath: outputFile)
+        try? FileManager.default.removeItem(atPath: exitCodeFile)
+        try? FileManager.default.removeItem(atPath: exitCodeTmpFile)
+        try? FileManager.default.removeItem(atPath: tempScript)
+    }
+
+    if executionMode == .headless {
+        headlessGroup = try ProcessGroupHandle(
+            executablePath: "/bin/bash",
+            arguments: [tempScript]
+        )
+    } else {
+        let preferredTerminal = config.getPreferredTerminal() ?? TerminalConfig.getPreferredTerminal()
+        let appleScript = createAppleScript(for: preferredTerminal, command: "bash \"\(escapeForDoubleQuotedShell(tempScript))\"")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", appleScript]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
     
-    // Execute via AppleScript
-    let appleScript = createAppleScript(for: preferredTerminal, command: "bash \"\(escapeForDoubleQuotedShell(tempScript))\"")
-    
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    process.arguments = ["-e", appleScript]
-    try process.run()
-    
-    // Now stream the output
-    var streamedOutput = ""
+    // Now stream the output with bounded memory and UTF-8 safe decoding.
+    let maxOutputBytes = max(config.output.maxOutputSize, 1024)
+    var streamedData = Data()
+    var outputTruncated = false
     var lastReadPosition: UInt64 = 0
     let startTime = Date()
     var isComplete = false
@@ -400,7 +498,7 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     // Initial message
     var updates: [String] = []
     updates.append("""
-    🚀 Started streaming execution
+    🚀 Started streaming execution (mode: \(executionMode.rawValue))
     ├─ Command: \(commandString)
     ├─ Command ID: \(commandId)
     └─ Streaming updates every \(updateInterval)s...
@@ -408,38 +506,73 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     """)
     
     while !isComplete && Date().timeIntervalSince(startTime) < Double(maxDuration) {
-        try await Task.sleep(nanoseconds: UInt64(updateInterval) * 1_000_000_000)
-        
-        // Check if complete
-        if FileManager.default.fileExists(atPath: exitCodeFile) {
-            if let exitStr = try? String(contentsOfFile: exitCodeFile).trimmingCharacters(in: .whitespacesAndNewlines),
-               let code = Int32(exitStr) {
-                exitCode = code
-                isComplete = true
+        let tickDeadline = min(
+            Date().addingTimeInterval(Double(updateInterval)),
+            startTime.addingTimeInterval(Double(maxDuration))
+        )
+        while Date() < tickDeadline {
+            if readExitCode(at: exitCodeFile) != nil {
+                break
             }
+            if let group = headlessGroup, !group.isRunning {
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         
-        // Read new output
-        if FileManager.default.fileExists(atPath: outputFile) {
+        // Check if complete (never spin on an empty or truncated exitCodeFile).
+        if let code = readExitCode(at: exitCodeFile) {
+            exitCode = code
+            isComplete = true
+        } else if let group = headlessGroup, !group.isRunning {
+            // Leader exited abnormally without writing a valid exitCodeFile.
+            exitCode = group.exitCode ?? -1
+            isComplete = true
+        }
+        
+        // Read new output bounded to remaining maxOutputBytes (never spike heap).
+        if !outputTruncated, FileManager.default.fileExists(atPath: outputFile) {
             if let fileHandle = FileHandle(forReadingAtPath: outputFile) {
+                defer { fileHandle.closeFile() }
                 fileHandle.seek(toFileOffset: lastReadPosition)
-                let newData = fileHandle.readDataToEndOfFile()
-                lastReadPosition = fileHandle.offsetInFile
-                fileHandle.closeFile()
-                
-                if let newOutput = String(data: newData, encoding: .utf8), !newOutput.isEmpty {
-                    streamedOutput += newOutput
-                    let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
-                    updates.append("📝 [\(elapsed)s] New output:\n\(newOutput)")
+                let remaining = maxOutputBytes - streamedData.count
+                if remaining > 0 {
+                    let readResult = readPipeToEOF(fd: fileHandle.fileDescriptor, maxBytes: remaining)
+                    lastReadPosition = fileHandle.offsetInFile
+                    if readResult.truncated {
+                        outputTruncated = true
+                    }
+                    if !readResult.data.isEmpty {
+                        streamedData.append(readResult.data)
+                        let chunk = String(decoding: readResult.data, as: UTF8.self)
+                        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
+                        updates.append("📝 [\(elapsed)s] New output:\n\(chunk)")
+                    }
+                } else {
+                    let probe = readPipeToEOF(fd: fileHandle.fileDescriptor, maxBytes: 1)
+                    if !probe.data.isEmpty || probe.truncated {
+                        outputTruncated = true
+                    }
                 }
             }
         }
         
         // Progress indicator if no new output
-        if updates.last?.starts(with: "📝") != true {
+        if !isComplete && updates.last?.starts(with: "📝") != true {
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
             updates.append("⏳ [\(elapsed)s] Still running...")
         }
+    }
+
+    if !isComplete, let group = headlessGroup {
+        group.terminateGroup()
+        exitCode = 124
+        updates.append("⏱️ Timed out after \(maxDuration)s and terminated headless process group.")
+    }
+
+    var streamedOutput = String(decoding: streamedData, as: UTF8.self)
+    if outputTruncated {
+        streamedOutput += "\n... [truncated at \(maxOutputBytes) bytes]"
     }
     
     // Final summary
@@ -457,11 +590,6 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     📋 Full Output:
     \(streamedOutput.isEmpty ? "(no output)" : streamedOutput)
     """)
-    
-    // Cleanup
-    try? FileManager.default.removeItem(atPath: outputFile)
-    try? FileManager.default.removeItem(atPath: exitCodeFile)
-    try? FileManager.default.removeItem(atPath: tempScript)
     
     return CallTool.Result(
         content: [.text(updates.joined(separator: "\n"))],
@@ -636,10 +764,14 @@ func handleRunTemplate(params: CallTool.Parameters, logger: Logger, config: Conf
     
     logger.info("Running template '\(name)': \(command)")
     
-    // Execute the command using auto-retrieve
+    // Execute the command using auto-retrieve (forwarding optional execution_mode)
+    var executeArgs: [String: Value] = ["command": .string(command)]
+    if let modeVal = arguments["execution_mode"] {
+        executeArgs["execution_mode"] = modeVal
+    }
     let executeParams = CallTool.Parameters(
         name: "execute_with_auto_retrieve",
-        arguments: ["command": .string(command)]
+        arguments: executeArgs
     )
     
     let result = try await handleExecuteWithAutoRetrieveEnhanced(params: executeParams, logger: logger, config: config)

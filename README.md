@@ -78,7 +78,7 @@ Config, command history, templates, and SSH profiles live in `~/.warp-command-ru
 
 When `WCR_HOME` is set to a valid path, the server does not copy `~/.claude-command-runner` into that folder.
 
-An unsigned build is enough for the 34 non-keystroke tools. The five Warp-routing tools need a signed `.app` in `/Applications/`. Host snippets, signing, and the Sequoia recipe are under [Installation](#installation). Phone and website hosts need `--http` plus your own HTTPS tunnel. See [`docs/REMOTE.md`](docs/REMOTE.md).
+An unsigned or Homebrew build works out of the box in the default **headless** mode: `execute_command`, `execute_with_auto_retrieve`, `execute_with_streaming`, and `run_template` run directly via `/bin/bash` with zero Accessibility or Automation TCC prompts, preserving history, timeouts, and blocklist checks. Opt into visible Warp tab keystroke routing per call (`execution_mode: "terminal"`), via `WCR_EXECUTION_MODE=terminal`, or by setting `terminal.executionMode` to `"terminal"` in `~/.warp-command-runner/config.json`. Visible Warp keystroke routing needs a signed `.app` in `/Applications/`. Host snippets, signing, and the Sequoia recipe are under [Installation](#installation). Phone and website hosts need `--http` plus your own HTTPS tunnel. See [`docs/REMOTE.md`](docs/REMOTE.md).
 
 ## What's new in v8.0.0 — remote MCP
 

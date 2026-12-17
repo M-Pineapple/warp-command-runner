@@ -16,13 +16,22 @@ struct CommandExecutionResult: Codable {
     let timestamp: Date
 }
 
-// Actor for thread-safe command results storage
+// Actor for thread-safe command results storage (bounded to avoid unbounded RAM growth)
 actor CommandResultsStore {
+    private static let maxStoredResults = 200
     private var results: [String: CommandExecutionResult] = [:]
+    private var order: [String] = []
     
     func store(_ result: CommandExecutionResult) {
+        if results[result.commandId] == nil {
+            order.append(result.commandId)
+        }
         results[result.commandId] = result
         results["last"] = result
+        while order.count > Self.maxStoredResults {
+            let evicted = order.removeFirst()
+            results.removeValue(forKey: evicted)
+        }
     }
     
     func retrieve(_ commandId: String) -> CommandExecutionResult? {
@@ -207,7 +216,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 ),
                 Tool(
                     name: "execute_command",
-                    description: "Executes a terminal command and captures its output. Preferred for quick commands (ls, git status, cat, echo, etc.) that don't need a visible terminal tab. Use open_terminal_tab only for long-running processes.",
+                    description: "Executes a shell command and captures its output. Defaults to zero-TCC headless subprocess mode (no Accessibility/Automation prompts); set execution_mode to 'terminal' (or WCR_EXECUTION_MODE=terminal) to route visibly into your active Warp/terminal tab.",
                     inputSchema: .object([
                         "type": .string("object"),
                         "properties": .object([
@@ -218,6 +227,10 @@ struct WarpCommandRunner: AsyncParsableCommand {
                             "working_directory": .object([
                                 "type": .string("string"),
                                 "description": .string("Optional working directory for command execution")
+                            ]),
+                            "execution_mode": .object([
+                                "type": .string("string"),
+                                "description": .string("Optional execution mode: 'headless' (default, zero-TCC direct subprocess) or 'terminal' (visible Warp/terminal tab via AppleScript)")
                             ])
                         ]),
                         "required": .array([.string("command")])
@@ -225,7 +238,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 ),
                 Tool(
                     name: "execute_with_auto_retrieve",
-                    description: "Executes a command and automatically waits for and returns its output. Preferred for quick commands that don't need a visible terminal tab. Use open_terminal_tab only for long-running processes like builds or servers.",
+                    description: "Executes a command and returns its captured output. Returns immediately in default zero-TCC headless mode, or waits progressively when execution_mode is 'terminal'.",
                     inputSchema: .object([
                         "type": .string("object"),
                         "properties": .object([
@@ -236,6 +249,10 @@ struct WarpCommandRunner: AsyncParsableCommand {
                             "working_directory": .object([
                                 "type": .string("string"),
                                 "description": .string("Optional working directory for command execution")
+                            ]),
+                            "execution_mode": .object([
+                                "type": .string("string"),
+                                "description": .string("Optional execution mode: 'headless' (default, zero-TCC direct subprocess) or 'terminal' (visible Warp/terminal tab via AppleScript)")
                             ])
                         ]),
                         "required": .array([.string("command")])
@@ -305,6 +322,10 @@ struct WarpCommandRunner: AsyncParsableCommand {
                             "max_duration": .object([
                                 "type": .string("integer"),
                                 "description": .string("Maximum execution time in seconds (default: 120)")
+                            ]),
+                            "execution_mode": .object([
+                                "type": .string("string"),
+                                "description": .string("Optional execution mode: 'headless' (default, zero-TCC direct subprocess) or 'terminal' (visible Warp/terminal tab via AppleScript)")
                             ])
                         ]),
                         "required": .array([.string("command")])
@@ -338,7 +359,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 ),
                 Tool(
                     name: "run_template",
-                    description: "Execute a saved command template with variable substitution",
+                    description: "Execute a saved command template with variable substitution. Runs in default zero-TCC headless mode unless execution_mode is set to 'terminal'.",
                     inputSchema: .object([
                         "type": .string("object"),
                         "properties": .object([
@@ -349,6 +370,10 @@ struct WarpCommandRunner: AsyncParsableCommand {
                             "variables": .object([
                                 "type": .string("object"),
                                 "description": .string("Object with variable names and their values")
+                            ]),
+                            "execution_mode": .object([
+                                "type": .string("string"),
+                                "description": .string("Optional execution mode: 'headless' (default, zero-TCC direct subprocess) or 'terminal' (visible Warp/terminal tab via AppleScript)")
                             ])
                         ]),
                         "required": .array([.string("name")])

@@ -2,12 +2,58 @@ import Foundation
 import WCRIdentity
 import Logging
 
+/// How shell execution tools dispatch commands.
+public enum ExecutionMode: String, Codable, CaseIterable, Sendable {
+    /// Direct zero-TCC subprocess execution via `/bin/bash` (no Accessibility or Automation prompts).
+    case headless = "headless"
+    /// Opt-in visible terminal tab keystroke routing via AppleScript (Warp, iTerm, Terminal).
+    case terminal = "terminal"
+
+    public static func parse(_ raw: String) -> ExecutionMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "headless", "direct", "pty", "subprocess":
+            return .headless
+        case "terminal", "warp", "keystroke", "applescript":
+            return .terminal
+        default:
+            return nil
+        }
+    }
+}
+
+public enum ExecutionModeError: LocalizedError {
+    case invalidMode(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidMode(let value):
+            return "Invalid execution_mode '\(value)'. Use 'headless' (direct zero-TCC) or 'terminal' (visible Warp/terminal tab)."
+        }
+    }
+}
+
 /// Configuration structure for Warp Command Runner
 public struct Configuration: Codable {
     public struct Terminal: Codable {
         public var preferred: String = "auto"
         public var fallbackOrder: [String] = ["Warp", "WarpPreview", "iTerm", "Terminal"]
         public var customPaths: [String: String] = [:]
+        /// Default command execution mode: "headless" (zero-TCC) or "terminal" (AppleScript tab routing).
+        public var executionMode: String = ExecutionMode.headless.rawValue
+
+        public init() {}
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.preferred = try c.decodeIfPresent(String.self, forKey: .preferred) ?? "auto"
+            self.fallbackOrder = try c.decodeIfPresent([String].self, forKey: .fallbackOrder) ?? ["Warp", "WarpPreview", "iTerm", "Terminal"]
+            self.customPaths = try c.decodeIfPresent([String: String].self, forKey: .customPaths) ?? [:]
+            self.executionMode = try c.decodeIfPresent(String.self, forKey: .executionMode) ?? ExecutionMode.headless.rawValue
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case preferred, fallbackOrder, customPaths, executionMode
+        }
     }
     
     public struct Security: Codable {
@@ -250,6 +296,9 @@ public class ConfigurationManager {
         if configuration.terminal.fallbackOrder.isEmpty {
             errors.append("Terminal fallback order cannot be empty")
         }
+        if ExecutionMode.parse(configuration.terminal.executionMode) == nil {
+            errors.append("Terminal executionMode must be 'headless' or 'terminal'")
+        }
         
         // Validate security
         if configuration.security.maxCommandLength < 10 {
@@ -415,6 +464,29 @@ extension Configuration {
         return false
     }
     
+    /// Resolve effective execution mode: per-call arg > WCR_EXECUTION_MODE env > config.terminal.executionMode.
+    public func resolveExecutionMode(
+        argument: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> ExecutionMode {
+        if let arg = argument?.trimmingCharacters(in: .whitespacesAndNewlines), !arg.isEmpty {
+            guard let parsed = ExecutionMode.parse(arg) else {
+                throw ExecutionModeError.invalidMode(arg)
+            }
+            return parsed
+        }
+        if let env = environment["WCR_EXECUTION_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            guard let parsed = ExecutionMode.parse(env) else {
+                throw ExecutionModeError.invalidMode(env)
+            }
+            return parsed
+        }
+        guard let parsed = ExecutionMode.parse(terminal.executionMode) else {
+            throw ExecutionModeError.invalidMode(terminal.executionMode)
+        }
+        return parsed
+    }
+
     /// Get preferred terminal type
     public func getPreferredTerminal() -> TerminalConfig.TerminalType? {
         if terminal.preferred == "auto" {
