@@ -12,6 +12,11 @@ func handleExecuteWithAutoRetrieveEnhanced(params: CallTool.Parameters, logger: 
     
     // First, execute the command using the stable version
     let executeResult = try await handleExecuteCommandV2NoMonitoring(params: params, logger: logger, config: config)
+
+    // Short-circuit immediately on validation/security/timeout errors.
+    if executeResult.isError == true {
+        return executeResult
+    }
     
     // Extract command ID from the result text
     var resultText = ""
@@ -21,6 +26,13 @@ func handleExecuteWithAutoRetrieveEnhanced(params: CallTool.Parameters, logger: 
     let commandId = extractCommandId(from: resultText)
     
     if let commandId = commandId {
+        // Headless execution captures output synchronously and stores it before
+        // returning; avoid an artificial polling delay when the result is ready.
+        if await commandResultsStore.retrieve(commandId) != nil {
+            logger.info("Enhanced auto-retrieve: Output already captured headlessly for \(commandId)")
+            return executeResult
+        }
+
         logger.info("Enhanced auto-retrieve: Starting progressive monitoring for command \(commandId)")
         
         // Smart detection of command type

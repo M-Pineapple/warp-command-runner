@@ -164,7 +164,15 @@ func handleSelfCheck(params: CallTool.Parameters, logger: Logger) async -> CallT
     if dbCheck.status == "⚠️" { warnings += 1 }
     if dbCheck.status == "❌" { errors += 1 }
     
-    // 3. Terminal Check
+    // 3. Execution Mode & Terminal Check
+    let activeMode = (try? configManager.current.resolveExecutionMode()) ?? .headless
+    checks.append((
+        "Execution Mode",
+        "✅",
+        activeMode == .headless
+            ? "headless (zero-TCC direct subprocess; pass execution_mode='terminal' for visible Warp tab)"
+            : "terminal (visible tab routing via AppleScript)"
+    ))
     let terminalCheck = await checkTerminalAvailability()
     checks.append(("Terminal", terminalCheck.status, terminalCheck.detail))
     if terminalCheck.status == "⚠️" { warnings += 1 }
