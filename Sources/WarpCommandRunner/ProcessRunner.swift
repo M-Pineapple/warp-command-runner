@@ -164,10 +164,23 @@ func readToEndOfFile(_ handle: FileHandle) -> Data {
 /// cannot inherit another call's pipe ends.
 private let pipeCreateLock = NSLock()
 
+#if canImport(Glibc)
+@_silgen_name("pipe2")
+private func c_pipe2(_ fds: UnsafeMutablePointer<Int32>, _ flags: Int32) -> Int32
+
+private func siginfoPid(_ info: siginfo_t) -> pid_t {
+    info._sifields._sigchld.si_pid
+}
+#else
+private func siginfoPid(_ info: siginfo_t) -> pid_t {
+    info.si_pid
+}
+#endif
+
 private func makeCloexecPipe() throws -> (readFD: Int32, writeFD: Int32) {
     var fds: [Int32] = [-1, -1]
-    #if os(Linux)
-    guard pipe2(&fds, O_CLOEXEC) == 0 else {
+    #if canImport(Glibc)
+    guard c_pipe2(&fds, O_CLOEXEC) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EMFILE)
     }
     return (fds[0], fds[1])
@@ -368,17 +381,21 @@ final class ProcessGroupHandle: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(graceSeconds)
         while Date() < deadline {
-            var info = siginfo_t()
-            let peek = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
-            if peek == 0 && info.si_pid == pid {
-                break
-            }
-            if peek < 0 && errno == ECHILD {
-                lock.lock()
-                reaped = true
+            lock.lock()
+            if reaped {
                 lock.unlock()
                 return
             }
+            var info = siginfo_t()
+            let peek = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+            let exitedNow = (peek == 0 && siginfoPid(info) == pid)
+            let noChild = (peek < 0 && errno == ECHILD)
+            if noChild {
+                reaped = true
+            }
+            lock.unlock()
+            if noChild { return }
+            if exitedNow { break }
             usleep(20_000)
         }
 

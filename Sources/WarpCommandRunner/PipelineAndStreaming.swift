@@ -549,7 +549,10 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
                         updates.append("📝 [\(elapsed)s] New output:\n\(chunk)")
                     }
                 } else {
-                    outputTruncated = true
+                    let probe = readPipeToEOF(fd: fileHandle.fileDescriptor, maxBytes: 1)
+                    if !probe.data.isEmpty || probe.truncated {
+                        outputTruncated = true
+                    }
                 }
             }
         }
