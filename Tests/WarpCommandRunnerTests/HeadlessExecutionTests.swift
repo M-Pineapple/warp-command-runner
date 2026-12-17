@@ -402,6 +402,43 @@ final class HeadlessExecutionTests: XCTestCase {
         XCTAssertTrue(text(of: good).contains("headless"), text(of: good))
     }
 
+    func testBackgroundedGrandchildDoesNotBypassTimeoutAndConcurrentSpawnsDoNotInheritPipeFDs() async throws {
+        // Backgrounded grandchild (`sleep 30 &`) holds stdout open after bash exits;
+        // runProcess must sweep the process group at the timeout rather than hanging 30s.
+        let bgStart = Date()
+        let bgResult = try await runProcess(
+            executablePath: "/bin/bash",
+            arguments: ["-c", "sleep 30 & echo launched"],
+            timeout: 1.0
+        )
+        let bgElapsed = Date().timeIntervalSince(bgStart)
+        XCTAssertTrue(bgResult.timedOut)
+        XCTAssertTrue(bgResult.stdout.contains("launched"))
+        XCTAssertLessThan(bgElapsed, 4.0, "Backgrounded grandchild bypassed timeout (\(bgElapsed)s)")
+
+        // Overlapping slow + fast concurrent spawns must not inherit each other's pipe FDs.
+        async let slow = runProcess(
+            executablePath: "/bin/bash",
+            arguments: ["-c", "sleep 2; echo slow-done"],
+            timeout: 5.0
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let fastStart = Date()
+        let fastResult = try await runProcess(
+            executablePath: "/bin/bash",
+            arguments: ["-c", "echo fast-done"],
+            timeout: 5.0
+        )
+        let fastElapsed = Date().timeIntervalSince(fastStart)
+        XCTAssertEqual(fastResult.exitCode, 0)
+        XCTAssertTrue(fastResult.stdout.contains("fast-done"))
+        XCTAssertLessThan(fastElapsed, 1.2, "Fast spawn waited on overlapping slow spawn's FD (\(fastElapsed)s)")
+
+        let slowResult = try await slow
+        XCTAssertEqual(slowResult.exitCode, 0)
+        XCTAssertTrue(slowResult.stdout.contains("slow-done"))
+    }
+
     func testTruncateOutputRespectsUTF8ScalarBoundaries() {
         let emoji = String(repeating: "😀", count: 5) // 20 bytes
         let truncated = truncateOutput(emoji, maxBytes: 10)

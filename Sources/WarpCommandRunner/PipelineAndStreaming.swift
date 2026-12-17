@@ -312,6 +312,17 @@ private func formatPipelineResult(results: [PipelineStepResult], totalDuration: 
 
 // MARK: - Output Streaming Mode
 
+/// Parse an integer exit code from `path`, returning `nil` if the file does not
+/// exist yet, is still empty, or contains non-integer bytes.
+private func readExitCode(at path: String) -> Int32? {
+    guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+        return nil
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    return Int32(trimmed)
+}
+
 /// Execute with streaming output updates
 func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, config: Configuration) async throws -> CallTool.Result {
     guard let arguments = params.arguments,
@@ -422,13 +433,15 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     // not the while loop's exit code (which was always 0). Credit: Warp AI audit.
     let escapedOutputFile = escapeForDoubleQuotedShell(outputFile)
     let escapedExitCodeFile = escapeForDoubleQuotedShell(exitCodeFile)
+    let exitCodeTmpFile = "\(exitCodeFile).tmp"
+    let escapedExitCodeTmpFile = escapeForDoubleQuotedShell(exitCodeTmpFile)
     let wrappedCommand = """
     set -o pipefail
     (\(fullCommand)) 2>&1 | while IFS= read -r line; do
         echo "$line" >> "\(escapedOutputFile)"
         echo "$line"
     done
-    echo "${PIPESTATUS[0]}" > "\(escapedExitCodeFile)"
+    echo "${PIPESTATUS[0]}" > "\(escapedExitCodeTmpFile)" && mv -f "\(escapedExitCodeTmpFile)" "\(escapedExitCodeFile)"
     """
     
     // Start the command either directly (headless zero-TCC in its own process group)
@@ -452,6 +465,7 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
         }
         try? FileManager.default.removeItem(atPath: outputFile)
         try? FileManager.default.removeItem(atPath: exitCodeFile)
+        try? FileManager.default.removeItem(atPath: exitCodeTmpFile)
         try? FileManager.default.removeItem(atPath: tempScript)
     }
 
@@ -467,6 +481,8 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", appleScript]
         process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
     }
     
@@ -495,7 +511,7 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
             startTime.addingTimeInterval(Double(maxDuration))
         )
         while Date() < tickDeadline {
-            if FileManager.default.fileExists(atPath: exitCodeFile) {
+            if readExitCode(at: exitCodeFile) != nil {
                 break
             }
             if let group = headlessGroup, !group.isRunning {
@@ -504,39 +520,36 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         
-        // Check if complete
-        if FileManager.default.fileExists(atPath: exitCodeFile) {
-            if let exitStr = try? String(contentsOfFile: exitCodeFile).trimmingCharacters(in: .whitespacesAndNewlines),
-               let code = Int32(exitStr) {
-                exitCode = code
-                isComplete = true
-            }
+        // Check if complete (never spin on an empty or truncated exitCodeFile).
+        if let code = readExitCode(at: exitCodeFile) {
+            exitCode = code
+            isComplete = true
         } else if let group = headlessGroup, !group.isRunning {
-            // Leader exited abnormally without writing exitCodeFile; stop polling immediately.
+            // Leader exited abnormally without writing a valid exitCodeFile.
             exitCode = group.exitCode ?? -1
             isComplete = true
         }
         
-        // Read new output safely (UTF-8 replacement on partial bytes, capped at maxOutputSize)
-        if FileManager.default.fileExists(atPath: outputFile) {
+        // Read new output bounded to remaining maxOutputBytes (never spike heap).
+        if !outputTruncated, FileManager.default.fileExists(atPath: outputFile) {
             if let fileHandle = FileHandle(forReadingAtPath: outputFile) {
+                defer { fileHandle.closeFile() }
                 fileHandle.seek(toFileOffset: lastReadPosition)
-                let newData = readToEndOfFile(fileHandle)
-                lastReadPosition = fileHandle.offsetInFile
-                fileHandle.closeFile()
-                
-                if !newData.isEmpty {
-                    let remaining = maxOutputBytes - streamedData.count
-                    if remaining > 0 {
-                        let slice = newData.prefix(remaining)
-                        streamedData.append(slice)
-                        if slice.count < newData.count { outputTruncated = true }
-                        let chunk = String(decoding: slice, as: UTF8.self)
-                        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
-                        updates.append("📝 [\(elapsed)s] New output:\n\(chunk)")
-                    } else {
+                let remaining = maxOutputBytes - streamedData.count
+                if remaining > 0 {
+                    let readResult = readPipeToEOF(fd: fileHandle.fileDescriptor, maxBytes: remaining)
+                    lastReadPosition = fileHandle.offsetInFile
+                    if readResult.truncated {
                         outputTruncated = true
                     }
+                    if !readResult.data.isEmpty {
+                        streamedData.append(readResult.data)
+                        let chunk = String(decoding: readResult.data, as: UTF8.self)
+                        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
+                        updates.append("📝 [\(elapsed)s] New output:\n\(chunk)")
+                    }
+                } else {
+                    outputTruncated = true
                 }
             }
         }
