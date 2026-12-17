@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.0.5] - 2026-12-16
+
 ### Added
 
 - Linux container build (`Dockerfile`). On Linux the server lists the same 40 tools; the ten that drive Warp or other macOS apps return a "needs macOS" error, and `--http` is refused.
 - `resources/templates/list` answers with an empty list instead of "method not found".
+- `SECURITY.md` with private vulnerability reporting instructions and loopback/OAuth boundaries.
+- Prebuilt universal macOS release binary and Homebrew formula support.
 
 ### Fixed
 
