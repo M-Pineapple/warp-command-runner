@@ -30,8 +30,13 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
     }
 
     var executionModeArg: String?
-    if let rawMode = arguments["execution_mode"],
-       case .string(let modeString) = rawMode {
+    if let rawMode = arguments["execution_mode"] {
+        guard case .string(let modeString) = rawMode else {
+            return CallTool.Result(
+                content: [.text("Invalid 'execution_mode' parameter: expected string ('headless' or 'terminal').")],
+                isError: true
+            )
+        }
         executionModeArg = modeString
     }
 
@@ -41,6 +46,13 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
     } catch {
         return CallTool.Result(
             content: [.text(error.localizedDescription)],
+            isError: true
+        )
+    }
+
+    if executionMode == .terminal, !PlatformSupport.isMacOS {
+        return CallTool.Result(
+            content: [.text(PlatformSupport.needsMacOSMessage(for: params.name))],
             isError: true
         )
     }
@@ -88,6 +100,17 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
         )
     }
 
+    // Validate working_directory before persisting to history/analytics.
+    if executionMode == .headless, let dir = workingDirectory {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else {
+            return CallTool.Result(
+                content: [.text("❌ Working directory does not exist or is not a directory: \(dir)")],
+                isError: true
+            )
+        }
+    }
+
     // Include caution warning if command was flagged
     let cautionPrefix: String
     if interactivityCheck.level == .cautious {
@@ -101,8 +124,10 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
     logger.info("Executing command with ID: \(commandId) (mode: \(executionMode.rawValue))")
     logger.info("Command: \(commandString)")
 
-    let terminalType = config.getPreferredTerminal() ?? TerminalConfig.getPreferredTerminal()
-    let recordedTerminalLabel = executionMode == .headless ? "headless" : terminalType.rawValue
+    // Avoid disk config reload + NSWorkspace IPC in headless mode.
+    let preferredTerminal: TerminalConfig.TerminalType? =
+        executionMode == .terminal ? (config.getPreferredTerminal() ?? TerminalConfig.getPreferredTerminal()) : nil
+    let recordedTerminalLabel = preferredTerminal?.rawValue ?? "headless"
     let projectId = DatabaseManager.shared.detectProjectFromDirectory(workingDirectory ?? FileManager.default.currentDirectoryPath)
 
     let commandRecord = CommandRecord(
@@ -133,8 +158,8 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
         )
     }
 
-    let preferredTerminal = terminalType
-    logger.info("Using terminal: \(preferredTerminal.rawValue)")
+    let activeTerminal = preferredTerminal ?? .terminal
+    logger.info("Using terminal: \(activeTerminal.rawValue)")
 
     // Create the output capture script
     let scriptContent = createOutputCaptureScript(command: fullCommand, commandId: commandId)
@@ -155,7 +180,7 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
     // Send to terminal using AppleScript (via the shared runner: concurrent
     // pipe drain + timeout, and no cooperative-pool blocking)
     let bashCommand = "bash \"\(escapeForDoubleQuotedShell(tempScriptFile))\""
-    let appleScript = createAppleScript(for: preferredTerminal, command: bashCommand)
+    let appleScript = createAppleScript(for: activeTerminal, command: bashCommand)
 
     do {
         let dispatch = try await runProcess(
@@ -165,19 +190,19 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
         )
 
         if dispatch.timedOut {
-            logger.error("osascript timed out dispatching to \(preferredTerminal.rawValue)")
+            logger.error("osascript timed out dispatching to \(activeTerminal.rawValue)")
             return CallTool.Result(
-                content: [.text("Failed to send command: AppleScript dispatch timed out after 30s (is \(preferredTerminal.rawValue) responding?)")],
+                content: [.text("Failed to send command: AppleScript dispatch timed out after 30s (is \(activeTerminal.rawValue) responding?)")],
                 isError: true
             )
         }
 
         if dispatch.exitCode == 0 {
             // Command sent successfully
-            logger.info("Command sent to \(preferredTerminal.rawValue)")
+            logger.info("Command sent to \(activeTerminal.rawValue)")
 
             let result = """
-            \(cautionPrefix)✅ Command sent to \(preferredTerminal.rawValue):
+            \(cautionPrefix)✅ Command sent to \(activeTerminal.rawValue):
             \(commandString)
 
             📋 Command ID: \(commandId)
@@ -188,14 +213,14 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
             return CallTool.Result(content: [.text(result)], isError: false)
         } else {
             let error = dispatch.stderr.isEmpty ? "Unknown error" : dispatch.stderr
-            logger.error("Failed to send command to \(preferredTerminal.rawValue): \(error)")
+            logger.error("Failed to send command to \(activeTerminal.rawValue): \(error)")
 
             // Provide helpful error message
             let installedTerminals = TerminalConfig.detectInstalledTerminals()
-            var errorMessage = "Failed to send command to \(preferredTerminal.rawValue): \(error)"
+            var errorMessage = "Failed to send command to \(activeTerminal.rawValue): \(error)"
 
-            if !installedTerminals.contains(preferredTerminal) {
-                errorMessage += "\n\n⚠️ \(preferredTerminal.rawValue) is not installed."
+            if !installedTerminals.contains(activeTerminal) {
+                errorMessage += "\n\n⚠️ \(activeTerminal.rawValue) is not installed."
                 if !installedTerminals.isEmpty {
                     errorMessage += "\nAvailable terminals: \(installedTerminals.map { $0.rawValue }.joined(separator: ", "))"
                 }
@@ -238,29 +263,23 @@ private func executeCommandHeadless(
     logger: Logger,
     config: Configuration
 ) async -> CallTool.Result {
-    if let dir = workingDirectory {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else {
-            let message = "Working directory does not exist or is not a directory: \(dir)"
-            _ = DatabaseManager.shared.updateCommand(
-                commandId, stdout: "", stderr: message, exitCode: 1, completedAt: Date()
-            )
-            return CallTool.Result(content: [.text("❌ \(message)")], isError: true)
-        }
-    }
-
     let timeoutSeconds = max(config.output.captureTimeout, 1)
+    let maxBytes = max(config.output.maxOutputSize, 1024)
     do {
         let runResult = try await runProcess(
             executablePath: "/bin/bash",
             arguments: ["-c", commandString],
             currentDirectory: workingDirectory,
-            timeout: TimeInterval(timeoutSeconds)
+            timeout: TimeInterval(timeoutSeconds),
+            maxOutputBytes: maxBytes
         )
 
-        let maxBytes = max(config.output.maxOutputSize, 1024)
-        let stdout = truncateOutput(runResult.stdout, maxBytes: maxBytes)
-        let stderr = truncateOutput(runResult.stderr, maxBytes: maxBytes)
+        let stdout = runResult.stdoutTruncated
+            ? runResult.stdout + "\n... [truncated at \(maxBytes) bytes]"
+            : truncateOutput(runResult.stdout, maxBytes: maxBytes)
+        let stderr = runResult.stderrTruncated
+            ? runResult.stderr + "\n... [truncated at \(maxBytes) bytes]"
+            : truncateOutput(runResult.stderr, maxBytes: maxBytes)
         let completedAt = Date()
         let exitCode: Int32 = runResult.timedOut ? 124 : runResult.exitCode
 

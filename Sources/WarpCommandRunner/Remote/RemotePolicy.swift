@@ -31,7 +31,7 @@ enum RemotePolicy {
             return nil
         }
         return """
-        Remote MCP refused \(tool). That tool types into the front Warp tab, which is unsafe when you are not at the Mac.
+        Remote MCP refused \(tool). That tool can route commands into the front Warp tab, which is disabled by default for remote callers.
         Use execute_pipeline instead, or set remote.allowKeystrokeTools to true in config.json if you really want it.
         """
     }

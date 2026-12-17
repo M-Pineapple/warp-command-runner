@@ -16,13 +16,22 @@ struct CommandExecutionResult: Codable {
     let timestamp: Date
 }
 
-// Actor for thread-safe command results storage
+// Actor for thread-safe command results storage (bounded to avoid unbounded RAM growth)
 actor CommandResultsStore {
+    private static let maxStoredResults = 200
     private var results: [String: CommandExecutionResult] = [:]
+    private var order: [String] = []
     
     func store(_ result: CommandExecutionResult) {
+        if results[result.commandId] == nil {
+            order.append(result.commandId)
+        }
         results[result.commandId] = result
         results["last"] = result
+        while order.count > Self.maxStoredResults {
+            let evicted = order.removeFirst()
+            results.removeValue(forKey: evicted)
+        }
     }
     
     func retrieve(_ commandId: String) -> CommandExecutionResult? {
@@ -350,7 +359,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 ),
                 Tool(
                     name: "run_template",
-                    description: "Execute a saved command template with variable substitution",
+                    description: "Execute a saved command template with variable substitution. Runs in default zero-TCC headless mode unless execution_mode is set to 'terminal'.",
                     inputSchema: .object([
                         "type": .string("object"),
                         "properties": .object([
@@ -361,6 +370,10 @@ struct WarpCommandRunner: AsyncParsableCommand {
                             "variables": .object([
                                 "type": .string("object"),
                                 "description": .string("Object with variable names and their values")
+                            ]),
+                            "execution_mode": .object([
+                                "type": .string("string"),
+                                "description": .string("Optional execution mode: 'headless' (default, zero-TCC direct subprocess) or 'terminal' (visible Warp/terminal tab via AppleScript)")
                             ])
                         ]),
                         "required": .array([.string("name")])

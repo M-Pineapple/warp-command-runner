@@ -8,6 +8,45 @@ import MCP
 final class HeadlessExecutionTests: XCTestCase {
 
     private let logger = Logger(label: "test.headless")
+    private static var isolatedHome: URL!
+    private static var previousWCRHome: String?
+    private var previousExecutionModeEnv: String?
+
+    override class func setUp() {
+        super.setUp()
+        previousWCRHome = ProcessInfo.processInfo.environment["WCR_HOME"]
+        isolatedHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wcr-headless-home-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: isolatedHome, withIntermediateDirectories: true)
+        setenv("WCR_HOME", isolatedHome.path, 1)
+    }
+
+    override class func tearDown() {
+        if let prev = previousWCRHome {
+            setenv("WCR_HOME", prev, 1)
+        } else {
+            unsetenv("WCR_HOME")
+        }
+        if let dir = isolatedHome {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        super.tearDown()
+    }
+
+    override func setUp() {
+        super.setUp()
+        previousExecutionModeEnv = ProcessInfo.processInfo.environment["WCR_EXECUTION_MODE"]
+        unsetenv("WCR_EXECUTION_MODE")
+    }
+
+    override func tearDown() {
+        if let prevMode = previousExecutionModeEnv {
+            setenv("WCR_EXECUTION_MODE", prevMode, 1)
+        } else {
+            unsetenv("WCR_EXECUTION_MODE")
+        }
+        super.tearDown()
+    }
 
     private func text(of result: CallTool.Result) -> String {
         guard case .text(let value, _, _)? = result.content.first else { return "" }
@@ -34,7 +73,7 @@ final class HeadlessExecutionTests: XCTestCase {
         XCTAssertEqual(try decoded.resolveExecutionMode(environment: [:]), .headless)
     }
 
-    func testResolveExecutionModePrecedenceArgOverEnvOverConfig() throws {
+    func testResolveExecutionModePrecedenceAndInvalidConfigRejection() throws {
         var config = Configuration.default
         config.terminal.executionMode = "terminal"
 
@@ -49,6 +88,13 @@ final class HeadlessExecutionTests: XCTestCase {
         )
         XCTAssertThrowsError(
             try config.resolveExecutionMode(argument: "invalid-mode", environment: [:])
+        )
+        XCTAssertThrowsError(
+            try config.resolveExecutionMode(argument: nil, environment: ["WCR_EXECUTION_MODE": "invalid-env"])
+        )
+        config.terminal.executionMode = "terminl"
+        XCTAssertThrowsError(
+            try config.resolveExecutionMode(argument: nil, environment: [:])
         )
     }
 
@@ -73,6 +119,8 @@ final class HeadlessExecutionTests: XCTestCase {
         XCTAssertTrue(body.contains("Exit Code: 0"), body)
 
         let commandId = try XCTUnwrap(extractCommandId(from: body))
+        defer { try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: commandId)) }
+
         let retrieved = await handleGetCommandOutput(
             params: CallTool.Parameters(name: "get_command_output", arguments: ["command_id": .string(commandId)]),
             logger: logger
@@ -81,12 +129,30 @@ final class HeadlessExecutionTests: XCTestCase {
         XCTAssertTrue(retrievedText.contains("hello-headless"), retrievedText)
         XCTAssertTrue(retrievedText.contains("warn-line"), retrievedText)
         XCTAssertTrue(retrievedText.contains("Exit Code: 0"), retrievedText)
-
-        // Clean up disk capture file written by headless execution.
-        try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: commandId))
     }
 
-    func testHeadlessExecuteCommandHonoursWorkingDirectoryAndRejectsMissingDir() async throws {
+    func testHeadlessCommandGetsDevNullStdinAndDoesNotHang() async throws {
+        var config = Configuration.default
+        config.output.captureTimeout = 5
+        let start = Date()
+        let result = try await handleExecuteCommandV2NoMonitoring(
+            params: CallTool.Parameters(
+                name: "execute_command",
+                arguments: ["command": .string("cat"), "execution_mode": .string("headless")]
+            ),
+            logger: logger,
+            config: config
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(result.isError, false)
+        XCTAssertLessThan(elapsed, 2.0, "cat should receive immediate EOF on /dev/null stdin")
+        XCTAssertTrue(text(of: result).contains("Exit Code: 0"))
+        if let id = extractCommandId(from: text(of: result)) {
+            try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: id))
+        }
+    }
+
+    func testHeadlessExecuteCommandHonoursWorkingDirectoryAndTildeAndRejectsMissingDirBeforePersist() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("wcr-headless-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -109,6 +175,28 @@ final class HeadlessExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: id))
         }
 
+        // Tilde expansion
+        let tildeResult = try await handleExecuteCommandV2NoMonitoring(
+            params: CallTool.Parameters(
+                name: "execute_command",
+                arguments: [
+                    "command": .string("pwd -P"),
+                    "working_directory": .string("~"),
+                    "execution_mode": .string("headless"),
+                ]
+            ),
+            logger: logger,
+            config: config
+        )
+        XCTAssertEqual(tildeResult.isError, false)
+        let homePath = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        XCTAssertTrue(text(of: tildeResult).contains(homePath), text(of: tildeResult))
+        if let id = extractCommandId(from: text(of: tildeResult)) {
+            try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: id))
+        }
+
+        // Missing working directory must fail BEFORE persisting a command record.
+        let beforeCount = DatabaseManager.shared.commandCount()
         let badParams = CallTool.Parameters(
             name: "execute_command",
             arguments: [
@@ -120,9 +208,10 @@ final class HeadlessExecutionTests: XCTestCase {
         let badResult = try await handleExecuteCommandV2NoMonitoring(params: badParams, logger: logger, config: config)
         XCTAssertEqual(badResult.isError, true)
         XCTAssertTrue(text(of: badResult).contains("Working directory does not exist"))
+        XCTAssertEqual(DatabaseManager.shared.commandCount(), beforeCount)
     }
 
-    func testHeadlessExecuteCommandReportsNonZeroExitCodeAndEnforcesSecurityPolicies() async throws {
+    func testHeadlessExecuteCommandEnforcesSecurityAndValidationPolicies() async throws {
         let config = Configuration.default
 
         let nonZero = try await handleExecuteCommandV2NoMonitoring(
@@ -172,36 +261,57 @@ final class HeadlessExecutionTests: XCTestCase {
         )
         XCTAssertEqual(invalidMode.isError, true)
         XCTAssertTrue(text(of: invalidMode).contains("Invalid execution_mode"))
-    }
 
-    func testHeadlessExecuteCommandEnforcesTimeout() async throws {
-        var config = Configuration.default
-        config.output.captureTimeout = 1
-
-        let result = try await handleExecuteCommandV2NoMonitoring(
+        let nonStringMode = try await handleExecuteCommandV2NoMonitoring(
             params: CallTool.Parameters(
                 name: "execute_command",
-                arguments: ["command": .string("sleep 5"), "execution_mode": .string("headless")]
+                arguments: ["command": .string("echo hi"), "execution_mode": .int(123)]
             ),
             logger: logger,
             config: config
         )
+        XCTAssertEqual(nonStringMode.isError, true)
+        XCTAssertTrue(text(of: nonStringMode).contains("expected string"))
+    }
+
+    func testHeadlessCompoundCommandTimeoutKillsProcessGroupWithoutHangingPipe() async throws {
+        var config = Configuration.default
+        config.output.captureTimeout = 1
+
+        let start = Date()
+        let result = try await handleExecuteCommandV2NoMonitoring(
+            params: CallTool.Parameters(
+                name: "execute_command",
+                arguments: [
+                    "command": .string("sleep 30; printf '%s%s' NEVER _RAN"),
+                    "execution_mode": .string("headless"),
+                ]
+            ),
+            logger: logger,
+            config: config
+        )
+        let elapsed = Date().timeIntervalSince(start)
         XCTAssertEqual(result.isError, true)
+        XCTAssertLessThan(elapsed, 6.0, "Compound command timeout hung drainGroup for \(elapsed)s")
         let body = text(of: result)
         XCTAssertTrue(body.contains("timed out"), body)
         XCTAssertTrue(body.contains("Exit Code: 124"), body)
+        XCTAssertFalse(body.contains("NEVER_RAN"), body)
         if let id = extractCommandId(from: body) {
             try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: id))
         }
     }
 
-    func testHeadlessAutoRetrieveReturnsImmediatelyWithoutSleep() async throws {
+    func testHeadlessAutoRetrieveReturnsImmediatelyEvenWhenCommandContainsCommandIDPattern() async throws {
         let config = Configuration.default
         let start = Date()
         let result = try await handleExecuteWithAutoRetrieveEnhanced(
             params: CallTool.Parameters(
                 name: "execute_with_auto_retrieve",
-                arguments: ["command": .string("echo fast-auto"), "execution_mode": .string("headless")]
+                arguments: [
+                    "command": .string("echo 'Command ID: DEAD-BEEF fast-auto'"),
+                    "execution_mode": .string("headless"),
+                ]
             ),
             logger: logger,
             config: config
@@ -209,16 +319,16 @@ final class HeadlessExecutionTests: XCTestCase {
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertEqual(result.isError, false)
         XCTAssertTrue(text(of: result).contains("fast-auto"))
-        // Progressive AppleScript polling sleeps >= 2s; headless should return well under 1.5s.
         XCTAssertLessThan(elapsed, 1.5, "Headless auto-retrieve unexpectedly waited \(elapsed)s")
         if let id = extractCommandId(from: text(of: result)) {
             try? FileManager.default.removeItem(atPath: TempFiles.outputPath(commandId: id))
         }
     }
 
-    func testHeadlessStreamingCapturesOutputAndExitCode() async throws {
+    func testHeadlessStreamingCapturesOutputEnforcesInteractiveAndTerminatesProcessGroupOnTimeout() async throws {
         let config = Configuration.default
-        let result = try await handleExecuteWithStreaming(
+
+        let ok = try await handleExecuteWithStreaming(
             params: CallTool.Parameters(
                 name: "execute_with_streaming",
                 arguments: [
@@ -231,12 +341,65 @@ final class HeadlessExecutionTests: XCTestCase {
             logger: logger,
             config: config
         )
-        XCTAssertEqual(result.isError, false)
-        let body = text(of: result)
-        XCTAssertTrue(body.contains("mode: headless"), body)
-        XCTAssertTrue(body.contains("stream-line-1"), body)
-        XCTAssertTrue(body.contains("stream-line-2"), body)
-        XCTAssertTrue(body.contains("Exit Code: 0"), body)
+        XCTAssertEqual(ok.isError, false)
+        let okBody = text(of: ok)
+        XCTAssertTrue(okBody.contains("mode: headless"), okBody)
+        XCTAssertTrue(okBody.contains("stream-line-1"), okBody)
+        XCTAssertTrue(okBody.contains("stream-line-2"), okBody)
+        XCTAssertTrue(okBody.contains("Exit Code: 0"), okBody)
+
+        // Interactive command rejected up front in streaming mode
+        let interactive = try await handleExecuteWithStreaming(
+            params: CallTool.Parameters(
+                name: "execute_with_streaming",
+                arguments: ["command": .string("vim notes.txt"), "execution_mode": .string("headless")]
+            ),
+            logger: logger,
+            config: config
+        )
+        XCTAssertEqual(interactive.isError, true)
+        XCTAssertTrue(text(of: interactive).contains("INTERACTIVE COMMAND DETECTED"))
+
+        // Streaming timeout kills process group and leaves no leftover/recreated stream files
+        let start = Date()
+        let timedOut = try await handleExecuteWithStreaming(
+            params: CallTool.Parameters(
+                name: "execute_with_streaming",
+                arguments: [
+                    "command": .string("echo tick; sleep 30; echo never"),
+                    "update_interval": .int(1),
+                    "max_duration": .int(1),
+                    "execution_mode": .string("headless"),
+                ]
+            ),
+            logger: logger,
+            config: config
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(timedOut.isError, true)
+        XCTAssertLessThan(elapsed, 4.0)
+        XCTAssertTrue(text(of: timedOut).contains("Exit Code: 124"), text(of: timedOut))
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let leftover = (try? FileManager.default.contentsOfDirectory(atPath: TempFiles.directoryPath)) ?? []
+        XCTAssertFalse(leftover.contains { $0.contains("stream") }, "Orphan stream files remained: \(leftover)")
+    }
+
+    func testSelfCheckSurfacesInvalidExecutionModeEnv() async {
+        setenv("WCR_EXECUTION_MODE", "bogus-mode", 1)
+        let bad = await handleSelfCheck(
+            params: CallTool.Parameters(name: "self_check", arguments: [:]),
+            logger: logger
+        )
+        XCTAssertEqual(bad.isError, true)
+        XCTAssertTrue(text(of: bad).contains("Invalid execution_mode"), text(of: bad))
+
+        setenv("WCR_EXECUTION_MODE", "headless", 1)
+        let good = await handleSelfCheck(
+            params: CallTool.Parameters(name: "self_check", arguments: [:]),
+            logger: logger
+        )
+        XCTAssertEqual(good.isError, false)
+        XCTAssertTrue(text(of: good).contains("headless"), text(of: good))
     }
 
     func testTruncateOutputRespectsUTF8ScalarBoundaries() {

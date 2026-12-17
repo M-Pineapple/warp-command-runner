@@ -481,7 +481,10 @@ extension Configuration {
             }
             return parsed
         }
-        return ExecutionMode.parse(terminal.executionMode) ?? .headless
+        guard let parsed = ExecutionMode.parse(terminal.executionMode) else {
+            throw ExecutionModeError.invalidMode(terminal.executionMode)
+        }
+        return parsed
     }
 
     /// Get preferred terminal type

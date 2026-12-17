@@ -36,14 +36,16 @@ final class PlatformAndLifecycleTests: XCTestCase {
     }
 
     func testPortableToolsStayAvailableOffMacOS() {
-        for tool in ["execute_pipeline", "execute_and_parse", "ssh_execute", "list_recent_commands",
+        for tool in ["execute_command", "execute_with_auto_retrieve", "execute_with_streaming", "run_template",
+                     "execute_pipeline", "execute_and_parse", "ssh_execute", "list_recent_commands",
                      "self_check", "list_templates", "check_interactive", "emit_warp_event"] {
             XCTAssertNil(PlatformSupport.unavailableResult(for: tool, isMacOS: false), tool)
         }
     }
 
-    func testEveryKeystrokeToolIsMacOSOnly() {
-        XCTAssertTrue(RemotePolicy.keystrokeToolNames.isSubset(of: PlatformSupport.macOSOnlyToolNames))
+    func testUnconditionalKeystrokeSessionToolIsMacOSOnly() {
+        XCTAssertTrue(PlatformSupport.macOSOnlyToolNames.contains("send_to_session"))
+        XCTAssertTrue(PlatformSupport.macOSOnlyToolNames.contains("open_terminal_tab"))
     }
 
     // MARK: process output

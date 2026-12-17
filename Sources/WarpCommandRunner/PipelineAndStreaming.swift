@@ -331,8 +331,13 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     }
 
     var executionModeArg: String? = nil
-    if let rawMode = arguments["execution_mode"],
-       case .string(let modeString) = rawMode {
+    if let rawMode = arguments["execution_mode"] {
+        guard case .string(let modeString) = rawMode else {
+            return CallTool.Result(
+                content: [.text("Invalid 'execution_mode' parameter: expected string ('headless' or 'terminal').")],
+                isError: true
+            )
+        }
         executionModeArg = modeString
     }
 
@@ -344,6 +349,26 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
             content: [.text(error.localizedDescription)],
             isError: true
         )
+    }
+
+    if executionMode == .terminal, !PlatformSupport.isMacOS {
+        return CallTool.Result(
+            content: [.text(PlatformSupport.needsMacOSMessage(for: params.name))],
+            isError: true
+        )
+    }
+
+    // Interactive command detection (parity with execute_command).
+    let interactivityCheck = InteractiveCommandDetector.analyse(commandString)
+    if interactivityCheck.level == .interactive {
+        logger.warning("Blocked interactive streaming command: \(commandString)")
+        return CallTool.Result(
+            content: [.text(InteractiveCommandDetector.formatWarning(interactivityCheck))],
+            isError: true
+        )
+    }
+    if interactivityCheck.level == .cautious {
+        logger.info("Cautious streaming command detected: \(commandString) — \(interactivityCheck.explanation)")
     }
     
     // Get update interval (default 2 seconds) — accepts JSON numbers and strings
@@ -357,6 +382,13 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
         logger.warning("Blocked streaming command: \(commandString)")
         return CallTool.Result(
             content: [.text("🚫 Command blocked by security policy.")],
+            isError: true
+        )
+    }
+
+    if commandString.count > config.security.maxCommandLength {
+        return CallTool.Result(
+            content: [.text("📏 Command too long. Maximum length: \(config.security.maxCommandLength) characters.")],
             isError: true
         )
     }
@@ -388,16 +420,19 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     // Wrap command to capture output progressively
     // BUGFIX v4.0.1: Use pipefail and PIPESTATUS to capture the actual command's exit code,
     // not the while loop's exit code (which was always 0). Credit: Warp AI audit.
+    let escapedOutputFile = escapeForDoubleQuotedShell(outputFile)
+    let escapedExitCodeFile = escapeForDoubleQuotedShell(exitCodeFile)
     let wrappedCommand = """
     set -o pipefail
     (\(fullCommand)) 2>&1 | while IFS= read -r line; do
-        echo "$line" >> "\(outputFile)"
+        echo "$line" >> "\(escapedOutputFile)"
         echo "$line"
     done
-    echo "${PIPESTATUS[0]}" > "\(exitCodeFile)"
+    echo "${PIPESTATUS[0]}" > "\(escapedExitCodeFile)"
     """
     
-    // Start the command either directly (headless zero-TCC) or in a visible terminal via AppleScript
+    // Start the command either directly (headless zero-TCC in its own process group)
+    // or in a visible terminal via AppleScript
     let scriptContent = """
     #!/bin/bash
     umask 077
@@ -408,27 +443,37 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     try scriptContent.write(toFile: tempScript, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: TempFiles.scriptPOSIXPermissions], ofItemAtPath: tempScript)
 
-    var headlessProcess: Process? = nil
+    var headlessGroup: ProcessGroupHandle? = nil
+    defer {
+        // Always terminate any lingering process group (e.g. on Task cancellation)
+        // before removing temp files so no orphan child can recreate outputFile.
+        if let group = headlessGroup, group.isRunning {
+            group.terminateGroup()
+        }
+        try? FileManager.default.removeItem(atPath: outputFile)
+        try? FileManager.default.removeItem(atPath: exitCodeFile)
+        try? FileManager.default.removeItem(atPath: tempScript)
+    }
+
     if executionMode == .headless {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [tempScript]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        headlessProcess = process
+        headlessGroup = try ProcessGroupHandle(
+            executablePath: "/bin/bash",
+            arguments: [tempScript]
+        )
     } else {
         let preferredTerminal = config.getPreferredTerminal() ?? TerminalConfig.getPreferredTerminal()
         let appleScript = createAppleScript(for: preferredTerminal, command: "bash \"\(escapeForDoubleQuotedShell(tempScript))\"")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", appleScript]
+        process.standardInput = FileHandle.nullDevice
         try process.run()
     }
     
-    // Now stream the output
-    var streamedOutput = ""
+    // Now stream the output with bounded memory and UTF-8 safe decoding.
+    let maxOutputBytes = max(config.output.maxOutputSize, 1024)
+    var streamedData = Data()
+    var outputTruncated = false
     var lastReadPosition: UInt64 = 0
     let startTime = Date()
     var isComplete = false
@@ -453,6 +498,9 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
             if FileManager.default.fileExists(atPath: exitCodeFile) {
                 break
             }
+            if let group = headlessGroup, !group.isRunning {
+                break
+            }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         
@@ -463,20 +511,32 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
                 exitCode = code
                 isComplete = true
             }
+        } else if let group = headlessGroup, !group.isRunning {
+            // Leader exited abnormally without writing exitCodeFile; stop polling immediately.
+            exitCode = group.exitCode ?? -1
+            isComplete = true
         }
         
-        // Read new output
+        // Read new output safely (UTF-8 replacement on partial bytes, capped at maxOutputSize)
         if FileManager.default.fileExists(atPath: outputFile) {
             if let fileHandle = FileHandle(forReadingAtPath: outputFile) {
                 fileHandle.seek(toFileOffset: lastReadPosition)
-                let newData = fileHandle.readDataToEndOfFile()
+                let newData = readToEndOfFile(fileHandle)
                 lastReadPosition = fileHandle.offsetInFile
                 fileHandle.closeFile()
                 
-                if let newOutput = String(data: newData, encoding: .utf8), !newOutput.isEmpty {
-                    streamedOutput += newOutput
-                    let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
-                    updates.append("📝 [\(elapsed)s] New output:\n\(newOutput)")
+                if !newData.isEmpty {
+                    let remaining = maxOutputBytes - streamedData.count
+                    if remaining > 0 {
+                        let slice = newData.prefix(remaining)
+                        streamedData.append(slice)
+                        if slice.count < newData.count { outputTruncated = true }
+                        let chunk = String(decoding: slice, as: UTF8.self)
+                        let elapsed = String(format: "%.1f", Date().timeIntervalSince(startTime))
+                        updates.append("📝 [\(elapsed)s] New output:\n\(chunk)")
+                    } else {
+                        outputTruncated = true
+                    }
                 }
             }
         }
@@ -488,14 +548,15 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
         }
     }
 
-    if !isComplete, let child = headlessProcess, child.isRunning {
-        child.terminate()
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        if child.isRunning {
-            kill(child.processIdentifier, SIGKILL)
-        }
+    if !isComplete, let group = headlessGroup {
+        group.terminateGroup()
         exitCode = 124
-        updates.append("⏱️ Timed out after \(maxDuration)s and terminated headless child process.")
+        updates.append("⏱️ Timed out after \(maxDuration)s and terminated headless process group.")
+    }
+
+    var streamedOutput = String(decoding: streamedData, as: UTF8.self)
+    if outputTruncated {
+        streamedOutput += "\n... [truncated at \(maxOutputBytes) bytes]"
     }
     
     // Final summary
@@ -513,11 +574,6 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     📋 Full Output:
     \(streamedOutput.isEmpty ? "(no output)" : streamedOutput)
     """)
-    
-    // Cleanup
-    try? FileManager.default.removeItem(atPath: outputFile)
-    try? FileManager.default.removeItem(atPath: exitCodeFile)
-    try? FileManager.default.removeItem(atPath: tempScript)
     
     return CallTool.Result(
         content: [.text(updates.joined(separator: "\n"))],
