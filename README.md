@@ -25,9 +25,9 @@ This is for people who **don't live in Cursor or Claude Code**. If you already c
 
 **Can any cloud AI use this?** Any **local MCP host** can, over stdio. Phone apps and websites need **remote MCP**: you run `--http` and publish HTTPS with a tunnel **you** own. Guide: [`docs/REMOTE.md`](docs/REMOTE.md). Matrix: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
-## What's new in v8.0.2
+## What's new in v8.0.5
 
-Release 8.0.2 builds with swift-sdk 0.12.1 (no local patch) and ships a committed `Package.resolved` so a fresh clone resolves the same versions. Remote `--http` pairing from 8.0.1 still applies: a one-time code shown on the Mac authorizes a new client. Remote-mode users should update and delete `~/.warp-command-runner/oauth-store.json` to re-pair. Details: [`docs/REMOTE.md`](docs/REMOTE.md).
+Release 8.0.5 ships Linux container stdio support with clean `EOF`/`SIGTERM` shutdown, Linux CI tests, `AppIdentity`-backed app bundle versioning, `SECURITY.md`, and prebuilt universal macOS release binaries. Remote `--http` pairing from 8.0.1 still applies: a one-time code shown on the Mac authorizes a new client. Details: [`docs/REMOTE.md`](docs/REMOTE.md).
 
 The data folder is `~/.warp-command-runner` unless you set `WCR_HOME` (see [Data directory](#data-directory)).
 
@@ -36,7 +36,7 @@ The data folder is `~/.warp-command-runner` unless you set `WCR_HOME` (see [Data
 You need macOS 13 or later, Swift 6.0+ (Xcode 16+), and a local MCP host such as Warp Agent or Claude Desktop.
 
 ```bash
-git clone --branch v8.0.4 --depth 1 https://github.com/M-Pineapple/warp-command-runner.git
+git clone --branch v8.0.5 --depth 1 https://github.com/M-Pineapple/warp-command-runner.git
 cd warp-command-runner
 ./build.sh
 ```
@@ -932,7 +932,7 @@ Thank you for considering supporting my work! 🙏
 
 ## License
 
-MIT License – see [LICENSE](LICENSE) file for details
+MIT License. See [LICENSE](LICENSE) for details. Provided "as is", without warranty or support obligation. Report security issues privately via [SECURITY.md](SECURITY.md).
 
 ---
 
