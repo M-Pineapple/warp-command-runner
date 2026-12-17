@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.0] - 2026-12-17
+
+### Added
+
+- Zero-TCC headless subprocess execution mode is now the default for `execute_command`, `execute_with_auto_retrieve`, `execute_with_streaming`, and `run_template`, so unsigned and Homebrew installations work out of the box without macOS Accessibility or Automation TCC prompts ([#27](https://github.com/M-Pineapple/warp-command-runner/issues/27), [#29](https://github.com/M-Pineapple/warp-command-runner/pull/29)).
+- Opt-in visible Warp/terminal tab routing via per-call `execution_mode: "terminal"`, `WCR_EXECUTION_MODE=terminal`, or `terminal.executionMode` in `config.json` (backwards-compatible with older configs).
+- `execute_command`, `execute_with_auto_retrieve`, `execute_with_streaming`, and `run_template` now also run on Linux in headless mode while refusing `execution_mode: "terminal"` off macOS.
+
+### Fixed
+
+- Rebuilt `ProcessRunner` on POSIX `posix_spawn` with dedicated process groups (`POSIX_SPAWN_SETPGROUP`), `/dev/null` stdin redirection, `FD_CLOEXEC` pipe isolation across concurrent spawns, bounded pipe reads, and `waitid(..., WNOWAIT)` + synchronised `SIGTERM`/`SIGKILL` group sweeps before `waitpid` reap.
+- Added `InteractiveCommandDetector` and `maxCommandLength` enforcement, atomic exit-code file writes, bounded reads, and `defer` process-group cleanup to `execute_with_streaming`.
+- Isolated `WCR_HOME` in `examples/http_test_client.py` and `HeadlessExecutionTests`.
+
 ## [8.0.5] - 2026-12-16
 
 ### Added
