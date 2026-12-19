@@ -7,14 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.1.1] - 2026-12-19
+
 ### Fixed
 
-- Streamable HTTP `/mcp` now answers `GET` (SSE keepalives), `HEAD`, `DELETE`, and `OPTIONS` instead of `404`, so web hosts that probe or open a GET stream after OAuth can stay connected.
-- `GET /.well-known/openid-configuration` serves the same authorization-server metadata as `/.well-known/oauth-authorization-server`.
-- Refresh tokens keep a 30-day lifetime. An expired access token no longer deletes a still-valid refresh token.
-- JSON-RPC waiters are keyed by an internal request id with a timeout, so a duplicate client id cannot leak a continuation.
-- JSON-RPC batches and other non-object payloads return a JSON-RPC error object (`-32600`) with HTTP 400 instead of a bare `{"error":"invalid_request"}`.
-- Every HTTP request logs `HTTP <method> <path> -> <status>` to stderr. Authorization headers, tokens, query strings, and bodies are not logged.
+- Streamable HTTP `/mcp` now answers `GET` (SSE keepalives), `HEAD`, `DELETE` (`405` with `Allow`), and `OPTIONS` instead of `404`, with CORS headers on `/mcp` responses and SSE streams, so web MCP hosts that probe or open a `GET` stream after OAuth stay connected ([#31](https://github.com/M-Pineapple/warp-command-runner/pull/31)).
+- `GET /.well-known/openid-configuration` (and `/mcp` suffix) serves the same authorization-server metadata as `/.well-known/oauth-authorization-server`.
+- Refresh tokens keep a 30-day lifetime independent of the 1-hour access token and preserve existing token scopes on rotation.
+- Declared `items` schemas on array tool parameters (`execute_pipeline.steps` and `save_workspace_profile.default_commands`) so strict MCP hosts accept `tools/list`.
+- Hardened the HTTP handler and JSON-RPC bridge: FIFO response ordering, half-closed `POST /mcp` delivery, disconnect guards before SSE startup, `EventLoopGroup` shutdown on bind errors, JSON-RPC 2.0 request validation with `-32600` error objects on invalid or batch payloads, internal-UUID waiter keys with timeout and cancellation cleanup, and coalesced concurrent `initialize` calls.
+- Every HTTP request logs `HTTP <method> <path> -> <status>` to stderr without authorization headers, tokens, query strings, or bodies.
 
 ## [8.1.0] - 2026-12-17
 

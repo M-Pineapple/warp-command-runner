@@ -25,6 +25,10 @@ This is for people who **don't live in Cursor or Claude Code**. If you already c
 
 **Can any cloud AI use this?** Any **local MCP host** can, over stdio. Phone apps and websites need **remote MCP**: you run `--http` and publish HTTPS with a tunnel **you** own. Guide: [`docs/REMOTE.md`](docs/REMOTE.md). Matrix: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
+## What's new in v8.1.1
+
+Release 8.1.1 hardens remote Streamable HTTP and OAuth compatibility for web MCP hosts ([#31](https://github.com/M-Pineapple/warp-command-runner/pull/31)): `/mcp` now handles `GET` SSE keepalives, `HEAD`, `DELETE`, and `OPTIONS` with CORS headers, `/.well-known/openid-configuration` mirrors OAuth metadata, refresh tokens last 30 days and preserve scopes on rotation, array tool parameters declare `items` schemas for strict `tools/list` validators, and the HTTP handler enforces FIFO ordering, safe half-closed `POST` replies, disconnect guards, and JSON-RPC 2.0 validation. See [CHANGELOG.md](CHANGELOG.md).
+
 ## What's new in v8.1.0
 
 Release 8.1.0 makes zero-TCC **headless** subprocess execution the default for `execute_command`, `execute_with_auto_retrieve`, `execute_with_streaming`, and `run_template` (with POSIX process-group timeout cleanup, `/dev/null` stdin isolation, and Linux headless parity), so unsigned and Homebrew builds work out of the box without macOS Accessibility prompts. Opt into visible Warp/terminal tab routing per call (`execution_mode: "terminal"`), via `WCR_EXECUTION_MODE=terminal`, or in `config.json` (`terminal.executionMode`). See [CHANGELOG.md](CHANGELOG.md).
@@ -40,7 +44,7 @@ The data folder is `~/.warp-command-runner` unless you set `WCR_HOME` (see [Data
 You need macOS 13 or later, Swift 6.0+ (Xcode 16+), and a local MCP host such as Warp Agent or Claude Desktop.
 
 ```bash
-git clone --branch v8.1.0 --depth 1 https://github.com/M-Pineapple/warp-command-runner.git
+git clone --branch v8.1.1 --depth 1 https://github.com/M-Pineapple/warp-command-runner.git
 cd warp-command-runner
 ./build.sh
 ```
