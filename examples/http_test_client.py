@@ -25,6 +25,18 @@ def pick_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def req_sse_probe(port: int, path: str, headers=None):
+    """Read the first SSE comment, then close. Do not wait for the stream to end."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", path, headers=dict(headers or {}))
+    resp = conn.getresponse()
+    hdr = {k.lower(): v for k, v in resp.getheaders()}
+    status = resp.status
+    raw = resp.read(12)
+    conn.close()
+    return status, hdr, raw
+
+
 def req(port: int, method: str, path: str, data=None, headers=None, form=False):
     body = None
     hdrs = dict(headers or {})
@@ -107,9 +119,36 @@ def _run_smoke(proc: subprocess.Popen[str], port: int) -> int:
     try:
         wait_health(port, time.monotonic() + 15)
 
-        st, _, _ = req(port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        st, hdrs, raw = req(port, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
         if st != 401:
             raise RuntimeError(f"expected 401 without Bearer, got {st}")
+        if "resource_metadata" not in hdrs.get("www-authenticate", ""):
+            raise RuntimeError("401 missing WWW-Authenticate resource_metadata")
+        if json.loads(raw).get("error") != "invalid_token":
+            raise RuntimeError(f"401 body should be JSON invalid_token, got {raw!r}")
+
+        st, hdrs, raw = req(port, "GET", "/mcp")
+        if st != 401:
+            raise RuntimeError(f"expected GET /mcp 401 without Bearer, got {st}")
+        if "resource_metadata" not in hdrs.get("www-authenticate", ""):
+            raise RuntimeError("GET /mcp 401 missing WWW-Authenticate")
+
+        st, hdrs, _ = req(port, "HEAD", "/mcp")
+        if st != 401:
+            raise RuntimeError(f"expected HEAD /mcp 401 without Bearer, got {st}")
+
+        st, hdrs, _ = req(port, "OPTIONS", "/mcp")
+        if st != 204:
+            raise RuntimeError(f"expected OPTIONS /mcp 204, got {st}")
+        if hdrs.get("access-control-allow-origin") != "*":
+            raise RuntimeError(f"OPTIONS missing CORS origin: {hdrs}")
+
+        st, _, raw = req(port, "GET", "/.well-known/openid-configuration")
+        if st != 200:
+            raise RuntimeError(f"openid-configuration failed {st}: {raw!r}")
+        st, _, oauth_raw = req(port, "GET", "/.well-known/oauth-authorization-server")
+        if raw != oauth_raw:
+            raise RuntimeError("openid-configuration must match oauth-authorization-server")
 
         st, _, raw = req(
             port,
@@ -203,6 +242,27 @@ def _run_smoke(proc: subprocess.Popen[str], port: int) -> int:
         access = json.loads(raw)["access_token"]
         auth = {"Authorization": f"Bearer {access}"}
 
+        st, hdrs, raw = req(port, "HEAD", "/mcp", headers=auth)
+        if st != 200:
+            raise RuntimeError(f"HEAD /mcp with bearer should be 200, got {st}")
+        if raw:
+            raise RuntimeError("HEAD /mcp must have an empty body")
+
+        st, hdrs, raw = req(port, "DELETE", "/mcp", headers=auth)
+        if st != 405:
+            raise RuntimeError(f"DELETE /mcp with bearer should be 405, got {st}: {raw!r}")
+        allow = hdrs.get("allow", "")
+        if "GET" not in allow or "POST" not in allow:
+            raise RuntimeError(f"DELETE 405 missing Allow, got {allow!r}")
+
+        st, hdrs, raw = req_sse_probe(port, "/mcp", headers=auth)
+        if st != 200:
+            raise RuntimeError(f"GET /mcp with bearer should be 200 SSE, got {st}")
+        if "text/event-stream" not in hdrs.get("content-type", ""):
+            raise RuntimeError(f"GET /mcp should be text/event-stream, got {hdrs}")
+        if b": connected" not in raw:
+            raise RuntimeError(f"GET /mcp SSE missing connected comment: {raw!r}")
+
         st, _, raw = req(
             port,
             "POST",
@@ -255,6 +315,12 @@ def _run_smoke(proc: subprocess.Popen[str], port: int) -> int:
         )
         if st != 401:
             raise RuntimeError(f"expected 401 after revoke, got {st}")
+
+        blob = "".join(stderr_lines)
+        if access in blob:
+            raise RuntimeError("access token leaked to stderr")
+        if "HTTP GET /mcp -> 401" not in blob and "HTTP GET /mcp -> 200" not in blob:
+            raise RuntimeError(f"missing HTTP request log on stderr: {blob[-2000:]!r}")
 
         print("LOOPBACK_OK")
         return 0

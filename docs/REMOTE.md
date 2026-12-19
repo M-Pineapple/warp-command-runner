@@ -84,7 +84,7 @@ Set `remote.allowKeystrokeTools` to `true` only if you understand that a cloud m
 - Do not check tunnel tokens, certificates, or real hostnames into git.
 - Treat any connector you add as fully trusted. This MCP can run shell commands as you, including `execute_pipeline` and `ssh_execute`. The five Warp-routing tools are the only ones refused by default.
 - Authorizing a new client requires a one-time pairing code. It is shown only on the Mac, never in an HTTP response.
-- The OAuth `resource` parameter is stored on the authorisation code and is not yet checked at token exchange. A token from this server is valid for `POST /mcp` on this process.
+- The OAuth `resource` parameter is stored on the authorisation code and is not yet checked at token exchange. A token from this server is valid for `/mcp` on this process (`POST`, `GET`, `HEAD`, `DELETE`).
 - `requireMacApproval` in config is reserved. Pairing (8.0.1+) is the owner gate on Allow. That flag does not add a second prompt.
 
 ## Flags

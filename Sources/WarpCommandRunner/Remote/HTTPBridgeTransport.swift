@@ -7,17 +7,30 @@ import Logging
 
 /// Pairs Streamable HTTP POST bodies with MCP JSON-RPC responses on a
 /// long-lived 0.10 `Transport`. Requests are serialised so the SDK session
-/// stays coherent. Repeat `initialize` calls reuse the first result (cloud
-/// hosts retry initialize; the 0.10 server would otherwise error).
+/// stays coherent. Repeat `initialize` calls reuse the first result for the
+/// same requested protocol version (cloud hosts retry initialize; the 0.10
+/// server would otherwise error).
 actor HTTPBridgeTransport: Transport {
+    /// Pipeline steps may run for 600s. Leave headroom so a live tool call is
+    /// not cut off; abandoned waiters still cannot leak past this bound.
+    static let defaultRequestTimeoutNanoseconds: UInt64 = 900_000_000_000
+
     let logger: Logger
     private let stream: AsyncThrowingStream<Data, Error>
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
-    private var pending: [String: CheckedContinuation<Data, Error>] = [:]
-    private var cachedInitialize: Data?
+    private var pending: [String: Waiter] = [:]
+    private var cachedInitialize: [String: Data] = [:]
+    private let requestTimeoutNanoseconds: UInt64
 
-    init(logger: Logger) {
+    private struct Waiter {
+        let continuation: CheckedContinuation<Data, Error>
+        let timeoutTask: Task<Void, Never>
+        let clientIdJSON: Data?
+    }
+
+    init(logger: Logger, requestTimeoutNanoseconds: UInt64 = HTTPBridgeTransport.defaultRequestTimeoutNanoseconds) {
         self.logger = logger
+        self.requestTimeoutNanoseconds = requestTimeoutNanoseconds
         let pair = AsyncThrowingStream<Data, Error>.makeStream()
         self.stream = pair.stream
         self.continuation = pair.continuation
@@ -28,7 +41,8 @@ actor HTTPBridgeTransport: Transport {
     func disconnect() async {
         continuation.finish()
         for (_, waiter) in pending {
-            waiter.resume(throwing: CancellationError())
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(throwing: CancellationError())
         }
         pending.removeAll()
     }
@@ -38,11 +52,15 @@ actor HTTPBridgeTransport: Transport {
             logger.debug("MCP server sent a notification (\(data.count) bytes)")
             return
         }
-        pending.removeValue(forKey: id)?.resume(returning: data)
+        finish(internalId: id, payload: data)
     }
 
     func receive() -> AsyncThrowingStream<Data, Error> {
         stream
+    }
+
+    func pendingCount() -> Int {
+        pending.count
     }
 
     /// Handle one HTTP JSON-RPC body. Notifications return nil (HTTP 202).
@@ -50,11 +68,22 @@ actor HTTPBridgeTransport: Transport {
     /// Shell and keystroke tools are refused without one, so every remote path
     /// to `execute_pipeline` / `ssh_execute` passes the pairing-gated OAuth check.
     func handle(body: Data, token: OAuthService.AccessToken?) async throws -> Data? {
-        guard let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+        guard let token else { throw HTTPBridgeError.unauthorized }
+
+        let json: Any
+        do {
+            json = try JSONSerialization.jsonObject(with: body, options: [.fragmentsAllowed])
+        } catch {
             throw HTTPBridgeError.invalidJSON
         }
+        if json is [Any] {
+            throw HTTPBridgeError.invalidRequest
+        }
+        guard let obj = json as? [String: Any] else {
+            throw HTTPBridgeError.invalidRequest
+        }
+
         let method = obj["method"] as? String
-        guard let token else { throw HTTPBridgeError.unauthorized }
         if method == "tools/call",
            let params = obj["params"] as? [String: Any],
            let name = params["name"] as? String,
@@ -62,27 +91,57 @@ actor HTTPBridgeTransport: Transport {
            !token.scopes.contains("mcp") {
             throw HTTPBridgeError.unauthorized
         }
-        let id = jsonRPCId(body)
 
-        if method == "initialize", let cached = cachedInitialize, let id {
-            return rewrittenId(cached, to: id)
+        let hasId = obj.keys.contains("id")
+        let clientIdJSON = hasId ? encodeJSONValue(obj["id"] as Any) : nil
+        let protocolVersion = ((obj["params"] as? [String: Any])?["protocolVersion"] as? String) ?? ""
+
+        if method == "initialize", hasId, let cached = cachedInitialize[protocolVersion] {
+            return restoreClientId(cached, clientIdJSON: clientIdJSON)
         }
 
-        if id == nil {
+        if !hasId {
             continuation.yield(body)
             return nil
         }
 
-        let requestId = id!
-        let response: Data = try await withCheckedThrowingContinuation { cont in
-            pending[requestId] = cont
-            continuation.yield(body)
+        let internalId = UUID().uuidString
+        guard let outbound = rewriteRequestId(obj, to: internalId) else {
+            throw HTTPBridgeError.invalidRequest
         }
 
-        if method == "initialize" {
-            cachedInitialize = response
+        let timeoutNs = requestTimeoutNanoseconds
+        let response: Data = try await withCheckedThrowingContinuation { cont in
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                await self.finishTimeout(internalId: internalId)
+            }
+            pending[internalId] = Waiter(
+                continuation: cont,
+                timeoutTask: timeoutTask,
+                clientIdJSON: clientIdJSON
+            )
+            continuation.yield(outbound)
+        }
+
+        if method == "initialize",
+           let parsed = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+           parsed["result"] != nil {
+            cachedInitialize[protocolVersion] = response
         }
         return response
+    }
+
+    private func finish(internalId: String, payload: Data) {
+        guard let waiter = pending.removeValue(forKey: internalId) else { return }
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(returning: restoreClientId(payload, clientIdJSON: waiter.clientIdJSON))
+    }
+
+    private func finishTimeout(internalId: String) async {
+        guard let waiter = pending.removeValue(forKey: internalId) else { return }
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(returning: jsonRPCTimeout(clientIdJSON: waiter.clientIdJSON))
     }
 
     private func jsonRPCId(_ data: Data) -> String? {
@@ -93,21 +152,47 @@ actor HTTPBridgeTransport: Transport {
         return nil
     }
 
-    private func rewrittenId(_ data: Data, to newId: String) -> Data {
+    private func rewriteRequestId(_ obj: [String: Any], to internalId: String) -> Data? {
+        var copy = obj
+        copy["id"] = internalId
+        return try? JSONSerialization.data(withJSONObject: copy)
+    }
+
+    private func encodeJSONValue(_ value: Any) -> Data? {
+        try? JSONSerialization.data(withJSONObject: [value])
+    }
+
+    private func restoreClientId(_ data: Data, clientIdJSON: Data?) -> Data {
         guard var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return data
         }
-        if let n = Int(newId) {
-            obj["id"] = n
-        } else {
-            obj["id"] = newId
+        if let clientIdJSON,
+           let arr = try? JSONSerialization.jsonObject(with: clientIdJSON) as? [Any],
+           let id = arr.first {
+            obj["id"] = id
         }
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
+    }
+
+    private func jsonRPCTimeout(clientIdJSON: Data?) -> Data {
+        var obj: [String: Any] = [
+            "jsonrpc": "2.0",
+            "error": ["code": -32000, "message": "Request timed out"],
+        ]
+        if let clientIdJSON,
+           let arr = try? JSONSerialization.jsonObject(with: clientIdJSON) as? [Any],
+           let id = arr.first {
+            obj["id"] = id
+        } else {
+            obj["id"] = NSNull()
+        }
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"Request timed out\"},\"id\":null}".utf8)
     }
 }
 
 enum HTTPBridgeError: Error {
     case invalidJSON
+    case invalidRequest
     case unauthorized
 }
 #endif

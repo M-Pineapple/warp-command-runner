@@ -17,40 +17,97 @@ final class RemoteHTTPServer: @unchecked Sendable {
     private let bridge: HTTPBridgeTransport
     private let listenPort: Int
     private let issuer: String
+    private let sseKeepaliveInterval: TimeAmount
+    let sseStreams = SSEStreamCounter()
+    private let lock = NSLock()
+    private var boundChannel: Channel?
 
     init(
         logger: Logger,
         oauth: OAuthService,
         bridge: HTTPBridgeTransport,
         listenPort: Int,
-        issuer: String
+        issuer: String,
+        sseKeepaliveInterval: TimeAmount = .seconds(15)
     ) {
         self.logger = logger
         self.oauth = oauth
         self.bridge = bridge
         self.listenPort = listenPort
         self.issuer = issuer
+        self.sseKeepaliveInterval = sseKeepaliveInterval
     }
 
     func bind() async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
             .childChannelInitializer { channel in
-                channel.pipeline.configureHTTPServerPipeline().flatMap {
+                // Pipelining assistance pauses reads until the response ends. GET /mcp
+                // SSE never sends HTTP .end, so that pause would hide the client FIN.
+                channel.pipeline.configureHTTPServerPipeline(withPipeliningAssistance: false).flatMap {
                     channel.pipeline.addHandler(RemoteHTTPHandler(
                         logger: self.logger,
                         oauth: self.oauth,
                         bridge: self.bridge,
-                        issuer: self.issuer
+                        issuer: self.issuer,
+                        sseStreams: self.sseStreams,
+                        sseKeepaliveInterval: self.sseKeepaliveInterval
                     ))
                 }
             }
         let channel = try await bootstrap.bind(host: "127.0.0.1", port: listenPort).get()
+        rememberBoundChannel(channel)
         logger.info("Remote MCP listening on http://127.0.0.1:\(listenPort)/mcp (loopback only)")
         logger.info("OAuth issuer: \(issuer)")
-        try await channel.closeFuture.get()
+        try await withTaskCancellationHandler {
+            try await channel.closeFuture.get()
+        } onCancel: {
+            channel.close(promise: nil)
+        }
         try await group.shutdownGracefully()
+        rememberBoundChannel(nil)
+    }
+
+    func shutdown() {
+        boundChannelSnapshot()?.close(promise: nil)
+    }
+
+    private func rememberBoundChannel(_ channel: Channel?) {
+        lock.lock()
+        boundChannel = channel
+        lock.unlock()
+    }
+
+    private func boundChannelSnapshot() -> Channel? {
+        lock.lock()
+        defer { lock.unlock() }
+        return boundChannel
+    }
+}
+
+/// Counts open GET /mcp SSE streams so tests can prove disconnect cancels keepalives.
+final class SSEStreamCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeCount = 0
+
+    var active: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount
+    }
+
+    func begin() {
+        lock.lock()
+        activeCount += 1
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        activeCount = max(0, activeCount - 1)
+        lock.unlock()
     }
 }
 
@@ -81,6 +138,12 @@ struct RequestBodyLimiter: Sendable {
     }
 }
 
+/// Finite JSON reply, or a long-lived GET /mcp SSE stream.
+enum HTTPRouteResult: Sendable {
+    case reply(HTTPReply)
+    case eventStream(mcpSessionId: String?)
+}
+
 final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
@@ -89,15 +152,28 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     private let oauth: OAuthService
     private let bridge: HTTPBridgeTransport
     private let issuer: String
+    private let sseStreams: SSEStreamCounter
+    private let sseKeepaliveInterval: TimeAmount
     private var head: HTTPRequestHead?
     private var buffer = ByteBuffer()
     private var limiter = RequestBodyLimiter()
+    private var keepaliveTask: RepeatedTask?
+    private var eventStreamActive = false
 
-    init(logger: Logger, oauth: OAuthService, bridge: HTTPBridgeTransport, issuer: String) {
+    init(
+        logger: Logger,
+        oauth: OAuthService,
+        bridge: HTTPBridgeTransport,
+        issuer: String,
+        sseStreams: SSEStreamCounter,
+        sseKeepaliveInterval: TimeAmount
+    ) {
         self.logger = logger
         self.oauth = oauth
         self.bridge = bridge
         self.issuer = issuer
+        self.sseStreams = sseStreams
+        self.sseKeepaliveInterval = sseKeepaliveInterval
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -114,58 +190,110 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             }
         case .end:
             guard let head else { return }
+            let path = Self.pathOnly(head.uri)
             if limiter.exceeded {
                 buffer.clear()
                 var headers = HTTPHeaders()
                 headers.add(name: "Connection", value: "close")
-                writeReply(HTTPReply(status: .payloadTooLarge, headers: headers, body: Data("{\"error\":\"request_too_large\"}".utf8)), context: context)
+                let reply = HTTPReply(status: .payloadTooLarge, headers: headers, body: Data("{\"error\":\"request_too_large\"}".utf8))
+                logRequest(method: head.method, path: path, status: reply.status)
+                writeReply(reply, method: head.method, context: context)
                 context.close(promise: nil)
                 return
             }
             let body = buffer.readData(length: buffer.readableBytes) ?? Data()
-            let promise = context.eventLoop.makePromise(of: HTTPReply.self)
+            let promise = context.eventLoop.makePromise(of: HTTPRouteResult.self)
             promise.completeWithTask {
-                await self.route(head: head, body: body)
+                await self.route(head: head, body: body, path: path)
             }
             let ctx = context
+            let method = head.method
             promise.futureResult.whenComplete { result in
-                switch result {
-                case .success(let reply):
-                    self.writeReply(reply, context: ctx)
-                case .failure(let error):
-                    self.writeReply(HTTPReply(status: .internalServerError, body: Data("\(error)".utf8)), context: ctx)
+                ctx.eventLoop.execute {
+                    switch result {
+                    case .success(.reply(let reply)):
+                        self.logRequest(method: method, path: path, status: reply.status)
+                        self.writeReply(reply, method: method, context: ctx)
+                    case .success(.eventStream(let sessionId)):
+                        self.logRequest(method: method, path: path, status: .ok)
+                        self.beginEventStream(mcpSessionId: sessionId, context: ctx)
+                    case .failure:
+                        self.logRequest(method: method, path: path, status: .internalServerError)
+                        self.writeReply(
+                            HTTPReply(
+                                status: .internalServerError,
+                                body: Data("{\"error\":\"internal_error\"}".utf8)
+                            ),
+                            method: method,
+                            context: ctx
+                        )
+                    }
                 }
             }
         }
     }
 
-    private func route(head: HTTPRequestHead, body: Data) async -> HTTPReply {
-        let path = URL(string: head.uri)?.path ?? head.uri
+    func channelInactive(context: ChannelHandlerContext) {
+        stopEventStream(closeChannel: false)
+        context.fireChannelInactive()
+    }
+
+    func handlerRemoved(context: ChannelHandlerContext) {
+        stopEventStream(closeChannel: false)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        stopEventStream(closeChannel: false)
+        context.close(promise: nil)
+        context.fireErrorCaught(error)
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if let event = event as? ChannelEvent, event == .inputClosed {
+            stopEventStream(closeChannel: true, context: context)
+            return
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    private func route(head: HTTPRequestHead, body: Data, path: String) async -> HTTPRouteResult {
         let method = head.method
 
         switch (method, path) {
         case (.GET, "/health"):
-            return json(.ok, ["ok": true, "name": AppIdentity.displayName])
+            return .reply(json(.ok, ["ok": true, "name": AppIdentity.displayName]))
         case (.GET, "/.well-known/oauth-protected-resource"),
              (.GET, "/.well-known/oauth-protected-resource/mcp"):
-            return json(.ok, await oauth.protectedResourceMetadata())
+            return .reply(json(.ok, await oauth.protectedResourceMetadata()))
         case (.GET, "/.well-known/oauth-authorization-server"),
-             (.GET, "/.well-known/oauth-authorization-server/mcp"):
-            return json(.ok, await oauth.authorizationServerMetadata())
+             (.GET, "/.well-known/oauth-authorization-server/mcp"),
+             (.GET, "/.well-known/openid-configuration"),
+             (.GET, "/.well-known/openid-configuration/mcp"):
+            return .reply(json(.ok, await oauth.authorizationServerMetadata()))
         case (.POST, "/register"):
-            return await handleRegister(body: body)
+            return .reply(await handleRegister(body: body))
         case (.GET, "/authorize"):
-            return await handleAuthorize(uri: head.uri)
+            return .reply(await handleAuthorize(uri: head.uri))
         case (.POST, "/authorize"):
-            return await handleConsent(body: body)
+            return .reply(await handleConsent(body: body))
         case (.POST, "/token"):
-            return await handleToken(body: body)
+            return .reply(await handleToken(body: body))
         case (.POST, "/revoke"):
-            return await handleRevoke(head: head, body: body)
+            return .reply(await handleRevoke(head: head, body: body))
         case (.POST, "/mcp"):
-            return await handleMCP(head: head, body: body)
+            return .reply(await handleMCP(head: head, body: body))
+        case (.GET, "/mcp"):
+            return await handleMCPGet(head: head)
+        case (.HEAD, "/mcp"):
+            return .reply(await handleMCPHead(head: head))
+        case (.DELETE, "/mcp"):
+            return .reply(await handleMCPDelete(head: head))
+        case (.OPTIONS, "/mcp"):
+            return .reply(handleMCPOptions())
+        case (_, "/mcp"):
+            return .reply(await handleMCPUnsupported(head: head))
         default:
-            return HTTPReply(status: .notFound, body: Data("not found".utf8), contentType: "text/plain")
+            return .reply(HTTPReply(status: .notFound, body: Data("not found".utf8), contentType: "text/plain"))
         }
     }
 
@@ -295,12 +423,7 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
 
     private func handleMCP(head: HTTPRequestHead, body: Data) async -> HTTPReply {
         guard let raw = bearer(head), let token = await oauth.validateAccessToken(raw) else {
-            var headers = HTTPHeaders()
-            headers.add(
-                name: "WWW-Authenticate",
-                value: "Bearer realm=\"\(AppIdentity.displayName)\", resource_metadata=\"\(issuer)/.well-known/oauth-protected-resource\""
-            )
-            return HTTPReply(status: .unauthorized, headers: headers, body: Data())
+            return unauthorized()
         }
         do {
             if let response = try await bridge.handle(body: body, token: token) {
@@ -308,11 +431,56 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             }
             return HTTPReply(status: .accepted, body: Data())
         } catch HTTPBridgeError.unauthorized {
-            return HTTPReply(status: .unauthorized, body: Data("{\"error\":\"unauthorized\"}".utf8), contentType: "application/json")
+            return unauthorized()
+        } catch HTTPBridgeError.invalidJSON {
+            return jsonRPCError(code: -32700, message: "Parse error")
+        } catch HTTPBridgeError.invalidRequest {
+            return jsonRPCError(code: -32600, message: "Invalid Request")
         } catch {
             logger.error("MCP HTTP error: \(error)")
-            return HTTPReply(status: .badRequest, body: Data("{\"error\":\"invalid_request\"}".utf8), contentType: "application/json")
+            return jsonRPCError(code: -32600, message: "Invalid Request")
         }
+    }
+
+    private func handleMCPGet(head: HTTPRequestHead) async -> HTTPRouteResult {
+        guard let raw = bearer(head), await oauth.validateAccessToken(raw) != nil else {
+            return .reply(unauthorized())
+        }
+        return .eventStream(mcpSessionId: mcpSessionId(head))
+    }
+
+    private func handleMCPHead(head: HTTPRequestHead) async -> HTTPReply {
+        guard let raw = bearer(head), await oauth.validateAccessToken(raw) != nil else {
+            return unauthorized()
+        }
+        var headers = HTTPHeaders()
+        headers.add(name: "Cache-Control", value: "no-cache")
+        if let session = mcpSessionId(head) {
+            headers.add(name: "Mcp-Session-Id", value: session)
+        }
+        return HTTPReply(status: .ok, headers: headers, body: Data(), contentType: "text/event-stream")
+    }
+
+    private func handleMCPDelete(head: HTTPRequestHead) async -> HTTPReply {
+        guard let raw = bearer(head), await oauth.validateAccessToken(raw) != nil else {
+            return unauthorized()
+        }
+        return methodNotAllowed()
+    }
+
+    private func handleMCPOptions() -> HTTPReply {
+        var headers = HTTPHeaders()
+        headers.add(name: "Access-Control-Allow-Origin", value: "*")
+        headers.add(name: "Access-Control-Allow-Methods", value: "POST, GET, HEAD, OPTIONS, DELETE")
+        headers.add(name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
+        return HTTPReply(status: .noContent, headers: headers, body: Data())
+    }
+
+    private func handleMCPUnsupported(head: HTTPRequestHead) async -> HTTPReply {
+        guard let raw = bearer(head), await oauth.validateAccessToken(raw) != nil else {
+            return unauthorized()
+        }
+        return methodNotAllowed()
     }
 
     private func tokenJSON(_ token: OAuthService.AccessToken) -> HTTPReply {
@@ -332,28 +500,119 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         return String(value.dropFirst(prefix.count))
     }
 
-    private func json(_ status: HTTPResponseStatus, _ object: [String: Any]) -> HTTPReply {
+    private func mcpSessionId(_ head: HTTPRequestHead) -> String? {
+        head.headers["mcp-session-id"].first.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private func unauthorized() -> HTTPReply {
+        var headers = HTTPHeaders()
+        headers.add(
+            name: "WWW-Authenticate",
+            value: "Bearer realm=\"\(AppIdentity.displayName)\", resource_metadata=\"\(issuer)/.well-known/oauth-protected-resource\""
+        )
+        return json(
+            .unauthorized,
+            [
+                "error": "invalid_token",
+                "error_description": "missing or invalid access token",
+            ],
+            headers: headers
+        )
+    }
+
+    private func methodNotAllowed() -> HTTPReply {
+        var headers = HTTPHeaders()
+        headers.add(name: "Allow", value: "POST, GET, HEAD, OPTIONS")
+        return json(.methodNotAllowed, ["error": "method_not_allowed"], headers: headers)
+    }
+
+    private func jsonRPCError(code: Int, message: String) -> HTTPReply {
+        json(.badRequest, [
+            "jsonrpc": "2.0",
+            "error": ["code": code, "message": message],
+            "id": NSNull(),
+        ])
+    }
+
+    private func json(_ status: HTTPResponseStatus, _ object: [String: Any], headers: HTTPHeaders = HTTPHeaders()) -> HTTPReply {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
-        return HTTPReply(status: status, body: data, contentType: "application/json")
+        return HTTPReply(status: status, headers: headers, body: data, contentType: "application/json")
     }
 
     private func oauthError(_ status: HTTPResponseStatus, _ code: String, _ description: String) -> HTTPReply {
         json(status, ["error": code, "error_description": description])
     }
 
-    private func writeReply(_ reply: HTTPReply, context: ChannelHandlerContext) {
+    private func logRequest(method: HTTPMethod, path: String, status: HTTPResponseStatus) {
+        logger.info("HTTP \(method.rawValue) \(path) -> \(status.code)")
+    }
+
+    private func writeReply(_ reply: HTTPReply, method: HTTPMethod, context: ChannelHandlerContext) {
         var headers = reply.headers
-        headers.add(name: "Content-Type", value: reply.contentType)
-        headers.add(name: "Content-Length", value: "\(reply.body.count)")
-        headers.add(name: "Cache-Control", value: "no-store")
+        if headers["content-type"].isEmpty {
+            headers.add(name: "Content-Type", value: reply.contentType)
+        }
+        let bodyLength = method == .HEAD ? 0 : reply.body.count
+        headers.add(name: "Content-Length", value: "\(bodyLength)")
+        if headers["cache-control"].isEmpty {
+            headers.add(name: "Cache-Control", value: "no-store")
+        }
         let head = HTTPResponseHead(version: .http1_1, status: reply.status, headers: headers)
         context.write(wrapOutboundOut(.head(head)), promise: nil)
-        if !reply.body.isEmpty {
+        if method != .HEAD, !reply.body.isEmpty {
             var buf = context.channel.allocator.buffer(capacity: reply.body.count)
             buf.writeBytes(reply.body)
             context.write(wrapOutboundOut(.body(.byteBuffer(buf))), promise: nil)
         }
         context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+    }
+
+    private func beginEventStream(mcpSessionId: String?, context: ChannelHandlerContext) {
+        eventStreamActive = true
+        sseStreams.begin()
+        var headers = HTTPHeaders()
+        headers.add(name: "Content-Type", value: "text/event-stream")
+        headers.add(name: "Cache-Control", value: "no-cache")
+        headers.add(name: "Connection", value: "keep-alive")
+        if let mcpSessionId {
+            headers.add(name: "Mcp-Session-Id", value: mcpSessionId)
+        }
+        let head = HTTPResponseHead(version: .http1_1, status: .ok, headers: headers)
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
+        var hello = context.channel.allocator.buffer(capacity: 16)
+        hello.writeString(": connected\n\n")
+        context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(hello))), promise: nil)
+        context.read()
+
+        let ctx = context
+        keepaliveTask = context.eventLoop.scheduleRepeatedTask(
+            initialDelay: sseKeepaliveInterval,
+            delay: sseKeepaliveInterval
+        ) { [weak self] task in
+            guard let self, ctx.channel.isActive else {
+                task.cancel()
+                self?.stopEventStream(closeChannel: false)
+                return
+            }
+            var ping = ctx.channel.allocator.buffer(capacity: 16)
+            ping.writeString(": keepalive\n\n")
+            ctx.writeAndFlush(self.wrapOutboundOut(.body(.byteBuffer(ping)))).whenFailure { _ in
+                task.cancel()
+                self.stopEventStream(closeChannel: true, context: ctx)
+            }
+        }
+    }
+
+    private func stopEventStream(closeChannel: Bool, context: ChannelHandlerContext? = nil) {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        if eventStreamActive {
+            eventStreamActive = false
+            sseStreams.end()
+        }
+        if closeChannel, let context, context.channel.isActive {
+            context.close(promise: nil)
+        }
     }
 
     private func consentHTML(clientId: String, redirectURI: String, challenge: String, state: String, resource: String) -> String {
@@ -396,6 +655,28 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 .removingPercentEncoding ?? parts[1]
         }
         return out
+    }
+
+    /// Path without query string, so logs never include OAuth codes or tokens.
+    static func pathOnly(_ uri: String) -> String {
+        let raw: String
+        if let q = uri.firstIndex(of: "?") {
+            raw = String(uri[..<q])
+        } else {
+            raw = uri
+        }
+        if raw.contains("://"), let url = URL(string: raw) {
+            let path = url.path
+            return Self.stripTrailingSlash(path.isEmpty ? "/" : path)
+        }
+        return Self.stripTrailingSlash(raw.isEmpty ? "/" : raw)
+    }
+
+    private static func stripTrailingSlash(_ path: String) -> String {
+        if path.count > 1, path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
     }
 }
 

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Streamable HTTP `/mcp` now answers `GET` (SSE keepalives), `HEAD`, `DELETE`, and `OPTIONS` instead of `404`, so web hosts that probe or open a GET stream after OAuth can stay connected.
+- `GET /.well-known/openid-configuration` serves the same authorization-server metadata as `/.well-known/oauth-authorization-server`.
+- Refresh tokens keep a 30-day lifetime. An expired access token no longer deletes a still-valid refresh token.
+- JSON-RPC waiters are keyed by an internal request id with a timeout, so a duplicate client id cannot leak a continuation.
+- JSON-RPC batches and other non-object payloads return a JSON-RPC error object (`-32600`) with HTTP 400 instead of a bare `{"error":"invalid_request"}`.
+- Every HTTP request logs `HTTP <method> <path> -> <status>` to stderr. Authorization headers, tokens, query strings, and bodies are not logged.
+
 ## [8.1.0] - 2026-12-17
 
 ### Added

@@ -29,7 +29,16 @@ actor OAuthService {
         var refreshToken: String
         var expiresAt: Date
         var scopes: [String]
+        /// Absent on records written before refresh tokens had their own lifetime.
+        var refreshExpiresAt: Date? = nil
+
+        var effectiveRefreshExpiry: Date {
+            refreshExpiresAt ?? expiresAt.addingTimeInterval(OAuthService.refreshTTL)
+        }
     }
+
+    static let accessTTL: TimeInterval = 3600
+    static let refreshTTL: TimeInterval = 30 * 24 * 3600
 
     struct Store: Codable, Sendable {
         var clients: [Client] = []
@@ -169,12 +178,14 @@ actor OAuthService {
         guard record.expiresAt > Date() else { throw OAuthError.invalidGrant }
         let expected = OAuthCrypto.s256Challenge(verifier: codeVerifier)
         guard expected == record.codeChallenge else { throw OAuthError.invalidGrant }
+        let now = Date()
         let token = AccessToken(
             token: OAuthCrypto.randomURLSafe(bytes: 32),
             clientId: clientId,
             refreshToken: OAuthCrypto.randomURLSafe(bytes: 32),
-            expiresAt: Date().addingTimeInterval(3600),
-            scopes: record.scopes
+            expiresAt: now.addingTimeInterval(Self.accessTTL),
+            scopes: record.scopes,
+            refreshExpiresAt: now.addingTimeInterval(Self.refreshTTL)
         )
         store.tokens.append(token)
         try persist()
@@ -186,13 +197,19 @@ actor OAuthService {
         guard let idx = store.tokens.firstIndex(where: { $0.refreshToken == refreshToken && $0.clientId == clientId }) else {
             throw OAuthError.invalidGrant
         }
+        let existing = store.tokens[idx]
+        guard existing.effectiveRefreshExpiry > Date() else {
+            throw OAuthError.invalidGrant
+        }
         store.tokens.remove(at: idx)
+        let now = Date()
         let token = AccessToken(
             token: OAuthCrypto.randomURLSafe(bytes: 32),
             clientId: clientId,
             refreshToken: OAuthCrypto.randomURLSafe(bytes: 32),
-            expiresAt: Date().addingTimeInterval(3600),
-            scopes: ["mcp"]
+            expiresAt: now.addingTimeInterval(Self.accessTTL),
+            scopes: ["mcp"],
+            refreshExpiresAt: now.addingTimeInterval(Self.refreshTTL)
         )
         store.tokens.append(token)
         try persist()
@@ -212,7 +229,9 @@ actor OAuthService {
     private func pruneExpired() {
         let now = Date()
         store.codes.removeAll { $0.expiresAt < now }
-        store.tokens.removeAll { $0.expiresAt < now }
+        // Keep the record while the refresh token is still live so rotation works
+        // after access-token expiry. An expired access token still fails bearer checks.
+        store.tokens.removeAll { $0.expiresAt < now && $0.effectiveRefreshExpiry < now }
     }
 
     private func persist() throws {
