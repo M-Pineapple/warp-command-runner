@@ -308,6 +308,15 @@ final class OutputCaptureScriptTests: XCTestCase {
     /// it produces decodes into CommandExecutionResult — including awkward
     /// output (quotes, unicode, non-zero exit).
     func testGeneratedScriptProducesDecodableJSON() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-capture-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let previous = ProcessInfo.processInfo.environment["WCR_HOME"]
+        setenv("WCR_HOME", home.path, 1)
+        defer {
+            if let previous { setenv("WCR_HOME", previous, 1) } else { unsetenv("WCR_HOME") }
+            try? FileManager.default.removeItem(at: home)
+        }
+
         let commandId = UUID().uuidString
         let script = createOutputCaptureScript(
             command: #"echo 'tricky "quoted" → unicode'; exit 7"#,
@@ -644,6 +653,84 @@ final class OAuthCryptoTests: XCTestCase {
         )
     }
 
+    func testRefreshGrantSurvivesAccessTokenExpiry() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let oauth = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let minted = try await mintPairingToken(oauth)
+        let beforeExpiry = await oauth.validateAccessToken(minted.token.token)
+        XCTAssertNotNil(beforeExpiry)
+
+        try rewriteStore(at: tmp) { store in
+            store.tokens[0].expiresAt = Date().addingTimeInterval(-120)
+        }
+        let afterExpiry = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let expiredBearer = await afterExpiry.validateAccessToken(minted.token.token)
+        XCTAssertNil(expiredBearer, "expired access token must not validate as bearer")
+        let rotated = try await afterExpiry.refresh(
+            refreshToken: minted.token.refreshToken,
+            clientId: minted.client.clientId
+        )
+        XCTAssertNotEqual(rotated.token, minted.token.token)
+        XCTAssertNotEqual(rotated.refreshToken, minted.token.refreshToken)
+        XCTAssertNotNil(rotated.refreshExpiresAt)
+        XCTAssertGreaterThan(rotated.effectiveRefreshExpiry, Date().addingTimeInterval(29 * 24 * 3600))
+        let rotatedBearer = await afterExpiry.validateAccessToken(rotated.token)
+        XCTAssertNotNil(rotatedBearer)
+    }
+
+    func testRefreshGrantFailsAfterRefreshTokenExpiry() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let oauth = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let minted = try await mintPairingToken(oauth)
+        try rewriteStore(at: tmp) { store in
+            store.tokens[0].expiresAt = Date().addingTimeInterval(-120)
+            store.tokens[0].refreshExpiresAt = Date().addingTimeInterval(-60)
+        }
+        let afterExpiry = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        do {
+            _ = try await afterExpiry.refresh(
+                refreshToken: minted.token.refreshToken,
+                clientId: minted.client.clientId
+            )
+            XCTFail("expired refresh token must fail")
+        } catch OAuthError.invalidGrant {
+            // expected
+        }
+        let expiredAccess = await afterExpiry.validateAccessToken(minted.token.token)
+        XCTAssertNil(expiredAccess)
+    }
+
+    func testLegacyTokenRecordWithoutRefreshExpiryStillDecodes() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let accessExpiry = formatter.string(from: Date().addingTimeInterval(-60))
+        let json = """
+        {"clients":[],"codes":[],"tokens":[{"token":"legacy-access","clientId":"legacy-client","refreshToken":"legacy-refresh","expiresAt":"\(accessExpiry)","scopes":["mcp"]}]}
+        """
+        try json.write(to: tmp, atomically: true, encoding: .utf8)
+        let oauth = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let legacyBearer = await oauth.validateAccessToken("legacy-access")
+        XCTAssertNil(legacyBearer)
+        let rotated = try await oauth.refresh(refreshToken: "legacy-refresh", clientId: "legacy-client")
+        XCTAssertNotEqual(rotated.token, "legacy-access")
+        XCTAssertNotNil(rotated.refreshExpiresAt)
+    }
+
+    func testRefreshPreservesExistingScopes() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let oauth = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let minted = try await mintPairingToken(oauth)
+        try rewriteStore(at: tmp) { store in store.tokens[0].scopes = ["mcp", "custom"] }
+        let reloaded = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let rotated = try await reloaded.refresh(refreshToken: minted.token.refreshToken, clientId: minted.client.clientId)
+        XCTAssertEqual(rotated.scopes, ["mcp", "custom"])
+    }
+
     func testRegistrationLimitPerWindow() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -669,6 +756,42 @@ final class OAuthCryptoTests: XCTestCase {
 private final class PairingCapture: @unchecked Sendable {
     var code: String?
     func handle(_ value: String) { code = value }
+}
+
+private func mintPairingToken(_ oauth: OAuthService) async throws -> (client: OAuthService.Client, token: OAuthService.AccessToken) {
+    let client = try await oauth.register(
+        clientName: "test",
+        redirectURIs: ["https://chatgpt.com/connector/oauth/callback"]
+    )
+    let verifier = OAuthCrypto.randomURLSafe()
+    let challenge = OAuthCrypto.s256Challenge(verifier: verifier)
+    let pairing = PairingCapture()
+    await oauth.setPairingDisplay { pairing.handle($0) }
+    await oauth.preparePairing()
+    let code = try await oauth.mintAuthorizationCode(
+        clientId: client.clientId,
+        redirectURI: "https://chatgpt.com/connector/oauth/callback",
+        codeChallenge: challenge,
+        resource: "https://mcp.example.com/mcp",
+        pairingCode: pairing.code
+    )
+    let token = try await oauth.exchangeCode(
+        code: code,
+        clientId: client.clientId,
+        redirectURI: "https://chatgpt.com/connector/oauth/callback",
+        codeVerifier: verifier
+    )
+    return (client, token)
+}
+
+private func rewriteStore(at url: URL, mutate: (inout OAuthService.Store) -> Void) throws {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    var store = try decoder.decode(OAuthService.Store.self, from: Data(contentsOf: url))
+    mutate(&store)
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(store).write(to: url, options: .atomic)
 }
 
 final class PairingCodeTests: XCTestCase {
