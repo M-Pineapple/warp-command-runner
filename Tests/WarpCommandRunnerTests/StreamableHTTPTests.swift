@@ -30,7 +30,7 @@ final class StreamableHTTPTests: XCTestCase {
         let options = try await harness.request("OPTIONS", mcp)
         XCTAssertEqual(options.status, 204)
         XCTAssertEqual(options.header("Access-Control-Allow-Origin"), "*")
-        XCTAssertEqual(options.header("Access-Control-Allow-Methods"), "POST, GET, HEAD, OPTIONS, DELETE")
+        XCTAssertEqual(options.header("Access-Control-Allow-Methods"), "POST, GET, HEAD, OPTIONS")
         XCTAssertEqual(
             options.header("Access-Control-Allow-Headers"),
             "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version"
@@ -125,11 +125,85 @@ final class StreamableHTTPTests: XCTestCase {
         XCTAssertFalse(blob.contains("wcr-oauth-code-secret"), blob)
         XCTAssertFalse(blob.contains("Authorization"), blob)
     }
+
+    func testHalfClosedPostStillReceivesResponse() async throws {
+        let harness = try await HTTPHarness.start()
+        defer { harness.stop() }
+        let pump = Task {
+            for try await data in await harness.bridge.receive() {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+                let reply: [String: Any] = ["jsonrpc": "2.0", "id": obj["id"] as Any, "result": ["pong": true]]
+                try await harness.bridge.send(JSONSerialization.data(withJSONObject: reply))
+            }
+        }
+        defer { pump.cancel() }
+        let token = try await harness.mintToken()
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}"
+        let client = try RawHTTPClient(url: harness.url("/mcp"))
+        defer { client.close() }
+        try client.send("POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(token.token)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+        client.halfCloseWrite()
+        let raw = String(decoding: client.readAll(), as: UTF8.self)
+        XCTAssertTrue(raw.contains("HTTP/1.1 200 OK"), raw)
+        XCTAssertTrue(raw.contains("Access-Control-Allow-Origin: *"), raw)
+        XCTAssertTrue(raw.contains("\"id\":42"), raw)
+    }
+    func testPipelinedRequestsReplyInOrder() async throws {
+        let harness = try await HTTPHarness.start()
+        defer { harness.stop() }
+        let pump = Task {
+            for try await data in await harness.bridge.receive() {
+                let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+                let tag = ((obj["params"] as? [String: Any])?["tag"] as? String) ?? ""
+                Task {
+                    if tag == "first" { try? await Task.sleep(nanoseconds: 80_000_000) }
+                    let reply: [String: Any] = ["jsonrpc": "2.0", "id": obj["id"] as Any, "result": ["tag": tag]]
+                    try? await harness.bridge.send(JSONSerialization.data(withJSONObject: reply))
+                }
+            }
+        }
+        defer { pump.cancel() }
+        let token = try await harness.mintToken()
+        let b1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"tag\":\"first\"}}"
+        let b2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{\"tag\":\"second\"}}"
+        let client = try RawHTTPClient(url: harness.url("/mcp"))
+        defer { client.close() }
+        let h = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(token.token)\r\nContent-Type: application/json\r\nContent-Length: "
+        try client.send("\(h)\(b1.utf8.count)\r\n\r\n\(b1)\(h)\(b2.utf8.count)\r\n\r\n\(b2)")
+        client.halfCloseWrite()
+        let raw = String(decoding: client.readAll(), as: UTF8.self)
+        let i1 = try XCTUnwrap(raw.range(of: "\"first\"")?.lowerBound, raw)
+        let i2 = try XCTUnwrap(raw.range(of: "\"second\"")?.lowerBound, raw)
+        XCTAssertLessThan(i1, i2)
+    }
+    func testSecondRequestOnActiveSSEAndBindConflictCleanup() async throws {
+        let harness = try await HTTPHarness.start()
+        defer { harness.stop() }
+        let token = try await harness.mintToken()
+        let client = try RawHTTPClient(url: harness.url("/mcp"))
+        let req = "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nAuthorization: Bearer \(token.token)\r\n\r\n"
+        try client.send(req)
+        let parsed = try client.readUntilSSEHello()
+        XCTAssertEqual(parsed.status, 200)
+        XCTAssertEqual(parsed.headers["access-control-allow-origin"], "*")
+        XCTAssertEqual(harness.server.sseStreams.active, 1)
+        try client.send(req)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(harness.server.sseStreams.active, 1)
+        client.close()
+        try await harness.waitForSSEIdle()
+        let b = HTTPBridgeTransport(logger: Logger(label: "wcr-conflict-b"))
+        let conflict = RemoteHTTPServer(logger: Logger(label: "wcr-conflict"), oauth: harness.oauth, bridge: b, listenPort: harness.port, issuer: harness.issuer)
+        do { try await conflict.bind(); XCTFail("expected bind conflict") } catch {}
+    }
 }
 
 private final class HTTPHarness {
     let server: RemoteHTTPServer
     let oauth: OAuthService
+    let bridge: HTTPBridgeTransport
+    let port: Int
     let issuer: String
     private let task: Task<Void, Error>
     private let tmp: URL
@@ -146,22 +220,25 @@ private final class HTTPHarness {
             logger = Logger(label: "wcr-http-test")
         }
         let oauth = OAuthService(issuer: issuer, storeURL: tmp.appendingPathComponent("oauth.json"))
+        let bridge = HTTPBridgeTransport(logger: logger)
         let server = RemoteHTTPServer(
             logger: logger,
             oauth: oauth,
-            bridge: HTTPBridgeTransport(logger: logger),
+            bridge: bridge,
             listenPort: port,
             issuer: issuer
         )
         let task = Task { try await server.bind() }
-        let harness = HTTPHarness(server: server, oauth: oauth, issuer: issuer, task: task, tmp: tmp)
+        let harness = HTTPHarness(server: server, oauth: oauth, bridge: bridge, port: port, issuer: issuer, task: task, tmp: tmp)
         try await harness.waitHealthy()
         return harness
     }
 
-    private init(server: RemoteHTTPServer, oauth: OAuthService, issuer: String, task: Task<Void, Error>, tmp: URL) {
+    private init(server: RemoteHTTPServer, oauth: OAuthService, bridge: HTTPBridgeTransport, port: Int, issuer: String, task: Task<Void, Error>, tmp: URL) {
         self.server = server
         self.oauth = oauth
+        self.bridge = bridge
+        self.port = port
         self.issuer = issuer
         self.task = task
         self.tmp = tmp
@@ -169,6 +246,7 @@ private final class HTTPHarness {
 
     func stop() {
         server.shutdown()
+        Task { await bridge.disconnect() }
         task.cancel()
         try? FileManager.default.removeItem(at: tmp)
     }
@@ -357,6 +435,22 @@ private final class RawHTTPClient: @unchecked Sendable {
             headers[name] = value
         }
         return (status, headers, preview)
+    }
+
+    func halfCloseWrite() {
+        lock.lock(); let socketFD = fd; lock.unlock()
+        if socketFD >= 0 { Darwin.shutdown(socketFD, SHUT_WR) }
+    }
+
+    func readAll() -> Data {
+        var out = Data()
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recvMore(&tmp)
+            if n <= 0 { break }
+            out.append(contentsOf: tmp.prefix(n))
+        }
+        return out
     }
 
     func close() {

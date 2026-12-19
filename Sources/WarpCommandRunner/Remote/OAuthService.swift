@@ -208,7 +208,7 @@ actor OAuthService {
             clientId: clientId,
             refreshToken: OAuthCrypto.randomURLSafe(bytes: 32),
             expiresAt: now.addingTimeInterval(Self.accessTTL),
-            scopes: ["mcp"],
+            scopes: existing.scopes,
             refreshExpiresAt: now.addingTimeInterval(Self.refreshTTL)
         )
         store.tokens.append(token)

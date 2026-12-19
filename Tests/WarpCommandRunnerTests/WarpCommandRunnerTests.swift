@@ -720,6 +720,17 @@ final class OAuthCryptoTests: XCTestCase {
         XCTAssertNotNil(rotated.refreshExpiresAt)
     }
 
+    func testRefreshPreservesExistingScopes() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let oauth = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let minted = try await mintPairingToken(oauth)
+        try rewriteStore(at: tmp) { store in store.tokens[0].scopes = ["mcp", "custom"] }
+        let reloaded = OAuthService(issuer: "https://mcp.example.com", storeURL: tmp)
+        let rotated = try await reloaded.refresh(refreshToken: minted.token.refreshToken, clientId: minted.client.clientId)
+        XCTAssertEqual(rotated.scopes, ["mcp", "custom"])
+    }
+
     func testRegistrationLimitPerWindow() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tmp) }

@@ -20,6 +20,7 @@ actor HTTPBridgeTransport: Transport {
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
     private var pending: [String: Waiter] = [:]
     private var cachedInitialize: [String: Data] = [:]
+    private var inFlightInitialize: [String: Task<Data, Error>] = [:]
     private let requestTimeoutNanoseconds: UInt64
 
     private struct Waiter {
@@ -45,6 +46,7 @@ actor HTTPBridgeTransport: Transport {
             waiter.continuation.resume(throwing: CancellationError())
         }
         pending.removeAll()
+        inFlightInitialize.removeAll()
     }
 
     func send(_ data: Data) async throws {
@@ -83,7 +85,11 @@ actor HTTPBridgeTransport: Transport {
             throw HTTPBridgeError.invalidRequest
         }
 
-        let method = obj["method"] as? String
+        guard (obj["jsonrpc"] as? String) == "2.0",
+              let method = obj["method"] as? String,
+              !method.isEmpty else {
+            throw HTTPBridgeError.invalidRequest
+        }
         if method == "tools/call",
            let params = obj["params"] as? [String: Any],
            let name = params["name"] as? String,
@@ -96,10 +102,31 @@ actor HTTPBridgeTransport: Transport {
         let clientIdJSON = hasId ? encodeJSONValue(obj["id"] as Any) : nil
         let protocolVersion = ((obj["params"] as? [String: Any])?["protocolVersion"] as? String) ?? ""
 
-        if method == "initialize", hasId, let cached = cachedInitialize[protocolVersion] {
-            return restoreClientId(cached, clientIdJSON: clientIdJSON)
-        }
+        if method == "initialize", hasId {
+            if let cached = cachedInitialize[protocolVersion] {
+                return restoreClientId(cached, clientIdJSON: clientIdJSON)
+            }
+            if let existing = inFlightInitialize[protocolVersion] {
+                let sharedResponse = try await existing.value
+                return restoreClientId(sharedResponse, clientIdJSON: clientIdJSON)
+            }
+            let initInternalId = UUID().uuidString
+            guard let outbound = rewriteRequestId(obj, to: initInternalId) else {
+                throw HTTPBridgeError.invalidRequest
+            }
+            let initTask = Task<Data, Error> {
+                try await self.sendAndAwait(internalId: initInternalId, outbound: outbound, clientIdJSON: clientIdJSON)
+            }
+            inFlightInitialize[protocolVersion] = initTask
+            defer { inFlightInitialize.removeValue(forKey: protocolVersion) }
 
+            let response = try await initTask.value
+            if let parsed = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+               parsed["result"] != nil {
+                cachedInitialize[protocolVersion] = response
+            }
+            return restoreClientId(response, clientIdJSON: clientIdJSON)
+        }
         if !hasId {
             continuation.yield(body)
             return nil
@@ -109,27 +136,40 @@ actor HTTPBridgeTransport: Transport {
         guard let outbound = rewriteRequestId(obj, to: internalId) else {
             throw HTTPBridgeError.invalidRequest
         }
-
+        return try await sendAndAwait(internalId: internalId, outbound: outbound, clientIdJSON: clientIdJSON)
+    }
+    private func sendAndAwait(internalId: String, outbound: Data, clientIdJSON: Data?) async throws -> Data {
         let timeoutNs = requestTimeoutNanoseconds
-        let response: Data = try await withCheckedThrowingContinuation { cont in
-            let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                await self.finishTimeout(internalId: internalId)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                let timeoutTask = Task {
+                    do {
+                        try await Task.sleep(nanoseconds: timeoutNs)
+                    } catch {
+                        return
+                    }
+                    await self.finishTimeout(internalId: internalId)
+                }
+                pending[internalId] = Waiter(
+                    continuation: cont,
+                    timeoutTask: timeoutTask,
+                    clientIdJSON: clientIdJSON
+                )
+                continuation.yield(outbound)
             }
-            pending[internalId] = Waiter(
-                continuation: cont,
-                timeoutTask: timeoutTask,
-                clientIdJSON: clientIdJSON
-            )
-            continuation.yield(outbound)
+        } onCancel: {
+            Task { await self.cancelPending(internalId: internalId) }
         }
+    }
 
-        if method == "initialize",
-           let parsed = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
-           parsed["result"] != nil {
-            cachedInitialize[protocolVersion] = response
-        }
-        return response
+    private func cancelPending(internalId: String) {
+        guard let waiter = pending.removeValue(forKey: internalId) else { return }
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(throwing: CancellationError())
     }
 
     private func finish(internalId: String, payload: Data) {

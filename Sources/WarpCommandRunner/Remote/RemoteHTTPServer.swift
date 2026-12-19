@@ -40,34 +40,44 @@ final class RemoteHTTPServer: @unchecked Sendable {
 
     func bind() async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
-            .childChannelInitializer { channel in
-                // Pipelining assistance pauses reads until the response ends. GET /mcp
-                // SSE never sends HTTP .end, so that pause would hide the client FIN.
-                channel.pipeline.configureHTTPServerPipeline(withPipeliningAssistance: false).flatMap {
-                    channel.pipeline.addHandler(RemoteHTTPHandler(
-                        logger: self.logger,
-                        oauth: self.oauth,
-                        bridge: self.bridge,
-                        issuer: self.issuer,
-                        sseStreams: self.sseStreams,
-                        sseKeepaliveInterval: self.sseKeepaliveInterval
-                    ))
+        let bindError: Error?
+        do {
+            let bootstrap = ServerBootstrap(group: group)
+                .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+                .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+                .childChannelInitializer { channel in
+                    // Pipelining assistance pauses reads until the response ends. GET /mcp
+                    // SSE never sends HTTP .end, so that pause would hide the client FIN.
+                    channel.pipeline.configureHTTPServerPipeline(withPipeliningAssistance: false).flatMap {
+                        channel.pipeline.addHandler(RemoteHTTPHandler(
+                            logger: self.logger,
+                            oauth: self.oauth,
+                            bridge: self.bridge,
+                            issuer: self.issuer,
+                            sseStreams: self.sseStreams,
+                            sseKeepaliveInterval: self.sseKeepaliveInterval
+                        ))
+                    }
                 }
+            let channel = try await bootstrap.bind(host: "127.0.0.1", port: listenPort).get()
+            rememberBoundChannel(channel)
+            logger.info("Remote MCP listening on http://127.0.0.1:\(listenPort)/mcp (loopback only)")
+            logger.info("OAuth issuer: \(issuer)")
+            try await withTaskCancellationHandler {
+                try await channel.closeFuture.get()
+            } onCancel: {
+                channel.close(promise: nil)
             }
-        let channel = try await bootstrap.bind(host: "127.0.0.1", port: listenPort).get()
-        rememberBoundChannel(channel)
-        logger.info("Remote MCP listening on http://127.0.0.1:\(listenPort)/mcp (loopback only)")
-        logger.info("OAuth issuer: \(issuer)")
-        try await withTaskCancellationHandler {
-            try await channel.closeFuture.get()
-        } onCancel: {
-            channel.close(promise: nil)
+            bindError = nil
+        } catch {
+            bindError = error
+        }
+        rememberBoundChannel(nil)
+        if let bindError {
+            try? await group.shutdownGracefully()
+            throw bindError
         }
         try await group.shutdownGracefully()
-        rememberBoundChannel(nil)
     }
 
     func shutdown() {
@@ -154,9 +164,20 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     private let issuer: String
     private let sseStreams: SSEStreamCounter
     private let sseKeepaliveInterval: TimeAmount
+    private struct PendingRequest {
+        let head: HTTPRequestHead
+        let path: String
+        let body: Data
+        let exceededLimit: Bool
+    }
+
     private var head: HTTPRequestHead?
     private var buffer = ByteBuffer()
     private var limiter = RequestBodyLimiter()
+    private var requestQueue: [PendingRequest] = []
+    private var processingRequest = false
+    private var inputClosed = false
+    private var isClosed = false
     private var keepaliveTask: RepeatedTask?
     private var eventStreamActive = false
 
@@ -177,6 +198,10 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        // Once this connection is streaming SSE, no further HTTP/1.1 requests can
+        // be answered on the same socket.
+        guard !eventStreamActive, !isClosed else { return }
+
         switch unwrapInboundIn(data) {
         case .head(let requestHead):
             head = requestHead
@@ -189,60 +214,94 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 buffer.clear()
             }
         case .end:
-            guard let head else { return }
-            let path = Self.pathOnly(head.uri)
-            if limiter.exceeded {
-                buffer.clear()
-                var headers = HTTPHeaders()
-                headers.add(name: "Connection", value: "close")
-                let reply = HTTPReply(status: .payloadTooLarge, headers: headers, body: Data("{\"error\":\"request_too_large\"}".utf8))
-                logRequest(method: head.method, path: path, status: reply.status)
-                writeReply(reply, method: head.method, context: context)
+            guard let currentHead = head else { return }
+            let exceeded = limiter.exceeded
+            let body = exceeded ? Data() : (buffer.readData(length: buffer.readableBytes) ?? Data())
+            head = nil
+            buffer.clear()
+            requestQueue.append(PendingRequest(
+                head: currentHead,
+                path: Self.pathOnly(currentHead.uri),
+                body: body,
+                exceededLimit: exceeded
+            ))
+            drainNextRequest(context: context)
+        }
+    }
+
+    private func drainNextRequest(context: ChannelHandlerContext) {
+        guard !processingRequest, !eventStreamActive, !isClosed else { return }
+        guard !requestQueue.isEmpty else {
+            if inputClosed, context.channel.isActive {
                 context.close(promise: nil)
-                return
             }
-            let body = buffer.readData(length: buffer.readableBytes) ?? Data()
-            let promise = context.eventLoop.makePromise(of: HTTPRouteResult.self)
-            promise.completeWithTask {
-                await self.route(head: head, body: body, path: path)
-            }
-            let ctx = context
-            let method = head.method
-            promise.futureResult.whenComplete { result in
-                ctx.eventLoop.execute {
-                    switch result {
-                    case .success(.reply(let reply)):
-                        self.logRequest(method: method, path: path, status: reply.status)
-                        self.writeReply(reply, method: method, context: ctx)
-                    case .success(.eventStream(let sessionId)):
-                        self.logRequest(method: method, path: path, status: .ok)
-                        self.beginEventStream(mcpSessionId: sessionId, context: ctx)
-                    case .failure:
-                        self.logRequest(method: method, path: path, status: .internalServerError)
-                        self.writeReply(
-                            HTTPReply(
-                                status: .internalServerError,
-                                body: Data("{\"error\":\"internal_error\"}".utf8)
-                            ),
-                            method: method,
-                            context: ctx
-                        )
+            return
+        }
+
+        let request = requestQueue.removeFirst()
+        if request.exceededLimit {
+            requestQueue.removeAll()
+            var headers = HTTPHeaders()
+            headers.add(name: "Connection", value: "close")
+            let reply = HTTPReply(status: .payloadTooLarge, headers: headers, body: Data("{\"error\":\"request_too_large\"}".utf8))
+            logRequest(method: request.head.method, path: request.path, status: reply.status)
+            writeReply(reply, method: request.head.method, context: context)
+            context.close(promise: nil)
+            return
+        }
+        processingRequest = true
+        let promise = context.eventLoop.makePromise(of: HTTPRouteResult.self)
+        promise.completeWithTask {
+            await self.route(head: request.head, body: request.body, path: request.path)
+        }
+        let ctx = context
+        let method = request.head.method
+        let path = request.path
+        promise.futureResult.whenComplete { result in
+            ctx.eventLoop.execute {
+                self.processingRequest = false
+                guard !self.isClosed, ctx.channel.isActive else {
+                    self.requestQueue.removeAll()
+                    return
+                }
+                switch result {
+                case .success(.reply(let reply)):
+                    self.logRequest(method: method, path: path, status: reply.status)
+                    self.writeReply(reply, method: method, context: ctx)
+                    self.drainNextRequest(context: ctx)
+                case .success(.eventStream(let sessionId)):
+                    self.requestQueue.removeAll()
+                    if self.inputClosed {
+                        ctx.close(promise: nil)
+                        return
                     }
+                    self.logRequest(method: method, path: path, status: .ok)
+                    self.beginEventStream(mcpSessionId: sessionId, context: ctx)
+                case .failure:
+                    self.logRequest(method: method, path: path, status: .internalServerError)
+                    self.writeReply(HTTPReply(status: .internalServerError, body: Data("{\"error\":\"internal_error\"}".utf8)), method: method, context: ctx)
+                    self.drainNextRequest(context: ctx)
                 }
             }
         }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        isClosed = true
+        requestQueue.removeAll()
         stopEventStream(closeChannel: false)
         context.fireChannelInactive()
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
+        isClosed = true
+        requestQueue.removeAll()
         stopEventStream(closeChannel: false)
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
+        isClosed = true
+        requestQueue.removeAll()
         stopEventStream(closeChannel: false)
         context.close(promise: nil)
         context.fireErrorCaught(error)
@@ -250,7 +309,12 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if let event = event as? ChannelEvent, event == .inputClosed {
-            stopEventStream(closeChannel: true, context: context)
+            inputClosed = true
+            if eventStreamActive {
+                stopEventStream(closeChannel: true, context: context)
+            } else if !processingRequest, requestQueue.isEmpty, context.channel.isActive {
+                context.close(promise: nil)
+            }
             return
         }
         context.fireUserInboundEventTriggered(event)
@@ -281,17 +345,21 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         case (.POST, "/revoke"):
             return .reply(await handleRevoke(head: head, body: body))
         case (.POST, "/mcp"):
-            return .reply(await handleMCP(head: head, body: body))
+            return .reply(withMCPCORS(await handleMCP(head: head, body: body)))
         case (.GET, "/mcp"):
-            return await handleMCPGet(head: head)
+            let result = await handleMCPGet(head: head)
+            if case .reply(let reply) = result {
+                return .reply(withMCPCORS(reply))
+            }
+            return result
         case (.HEAD, "/mcp"):
-            return .reply(await handleMCPHead(head: head))
+            return .reply(withMCPCORS(await handleMCPHead(head: head)))
         case (.DELETE, "/mcp"):
-            return .reply(await handleMCPDelete(head: head))
+            return .reply(withMCPCORS(await handleMCPDelete(head: head)))
         case (.OPTIONS, "/mcp"):
             return .reply(handleMCPOptions())
         case (_, "/mcp"):
-            return .reply(await handleMCPUnsupported(head: head))
+            return .reply(withMCPCORS(await handleMCPUnsupported(head: head)))
         default:
             return .reply(HTTPReply(status: .notFound, body: Data("not found".utf8), contentType: "text/plain"))
         }
@@ -471,7 +539,7 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     private func handleMCPOptions() -> HTTPReply {
         var headers = HTTPHeaders()
         headers.add(name: "Access-Control-Allow-Origin", value: "*")
-        headers.add(name: "Access-Control-Allow-Methods", value: "POST, GET, HEAD, OPTIONS, DELETE")
+        headers.add(name: "Access-Control-Allow-Methods", value: "POST, GET, HEAD, OPTIONS")
         headers.add(name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
         return HTTPReply(status: .noContent, headers: headers, body: Data())
     }
@@ -547,7 +615,19 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
         logger.info("HTTP \(method.rawValue) \(path) -> \(status.code)")
     }
 
+    private func withMCPCORS(_ reply: HTTPReply) -> HTTPReply {
+        var copy = reply
+        if copy.headers["access-control-allow-origin"].isEmpty {
+            copy.headers.add(name: "Access-Control-Allow-Origin", value: "*")
+        }
+        if copy.headers["access-control-expose-headers"].isEmpty {
+            copy.headers.add(name: "Access-Control-Expose-Headers", value: "Mcp-Session-Id")
+        }
+        return copy
+    }
+
     private func writeReply(_ reply: HTTPReply, method: HTTPMethod, context: ChannelHandlerContext) {
+        guard !isClosed, context.channel.isActive else { return }
         var headers = reply.headers
         if headers["content-type"].isEmpty {
             headers.add(name: "Content-Type", value: reply.contentType)
@@ -568,12 +648,15 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
     }
 
     private func beginEventStream(mcpSessionId: String?, context: ChannelHandlerContext) {
+        guard !isClosed, !inputClosed, !eventStreamActive, context.channel.isActive else { return }
         eventStreamActive = true
         sseStreams.begin()
         var headers = HTTPHeaders()
         headers.add(name: "Content-Type", value: "text/event-stream")
         headers.add(name: "Cache-Control", value: "no-cache")
         headers.add(name: "Connection", value: "keep-alive")
+        headers.add(name: "Access-Control-Allow-Origin", value: "*")
+        headers.add(name: "Access-Control-Expose-Headers", value: "Mcp-Session-Id")
         if let mcpSessionId {
             headers.add(name: "Mcp-Session-Id", value: mcpSessionId)
         }
