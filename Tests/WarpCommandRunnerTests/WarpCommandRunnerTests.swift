@@ -653,6 +653,12 @@ final class OAuthCryptoTests: XCTestCase {
         )
     }
 
+    func testOAuthTokenTTLConstants() {
+        XCTAssertEqual(OAuthService.accessTTL, 24 * 3600)
+        XCTAssertEqual(OAuthService.refreshTTL, 365 * 24 * 3600)
+        XCTAssertEqual(Int(OAuthService.accessTTL), 86_400)
+    }
+
     func testRefreshGrantSurvivesAccessTokenExpiry() async throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -674,7 +680,10 @@ final class OAuthCryptoTests: XCTestCase {
         XCTAssertNotEqual(rotated.token, minted.token.token)
         XCTAssertNotEqual(rotated.refreshToken, minted.token.refreshToken)
         XCTAssertNotNil(rotated.refreshExpiresAt)
-        XCTAssertGreaterThan(rotated.effectiveRefreshExpiry, Date().addingTimeInterval(29 * 24 * 3600))
+        XCTAssertGreaterThan(rotated.expiresAt, Date().addingTimeInterval(23 * 3600))
+        XCTAssertLessThan(rotated.expiresAt, Date().addingTimeInterval(25 * 3600))
+        XCTAssertGreaterThan(rotated.effectiveRefreshExpiry, Date().addingTimeInterval(364 * 24 * 3600))
+        XCTAssertLessThan(rotated.effectiveRefreshExpiry, Date().addingTimeInterval(366 * 24 * 3600))
         let rotatedBearer = await afterExpiry.validateAccessToken(rotated.token)
         XCTAssertNotNil(rotatedBearer)
     }
@@ -936,9 +945,18 @@ final class PairingCodePinTests: XCTestCase {
         let oauth = try RemoteHTTPBindPinTests.loadPinnedSource("Sources/WarpCommandRunner/Remote/OAuthService.swift")
         XCTAssertTrue(oauth.contains("Never returns the code to HTTP callers"))
         XCTAssertTrue(oauth.contains("pairing.consume(pairingCode)"))
+        XCTAssertTrue(oauth.contains("static let accessTTL: TimeInterval = 24 * 3600"))
+        XCTAssertTrue(oauth.contains("static let refreshTTL: TimeInterval = 365 * 24 * 3600"))
+        XCTAssertTrue(
+            oauth.contains("expiresAt: Date().addingTimeInterval(300)"),
+            "authorization-code lifetime stays 5 minutes"
+        )
+        XCTAssertTrue(http.contains("\"expires_in\": Int(OAuthService.accessTTL)"))
+        XCTAssertFalse(http.contains("\"expires_in\": 3600"))
         let pairing = try RemoteHTTPBindPinTests.loadPinnedSource("Sources/WarpCommandRunner/Remote/PairingCode.swift")
         XCTAssertTrue(pairing.contains("constantTimeEquals"))
         XCTAssertTrue(pairing.contains("SecRandomCopyBytes"))
+        XCTAssertTrue(pairing.contains("static let lifetime: TimeInterval = 600"))
         let bridge = try RemoteHTTPBindPinTests.loadPinnedSource("Sources/WarpCommandRunner/Remote/HTTPBridgeTransport.swift")
         XCTAssertTrue(bridge.contains("func handle(body: Data, token: OAuthService.AccessToken?)"))
         XCTAssertTrue(bridge.contains("HTTPBridgeError.unauthorized"))
