@@ -556,7 +556,7 @@ final class RemoteHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
             "access_token": token.token,
             "refresh_token": token.refreshToken,
             "token_type": "Bearer",
-            "expires_in": 3600,
+            "expires_in": Int(OAuthService.accessTTL),
             "scope": token.scopes.joined(separator: " "),
         ])
     }

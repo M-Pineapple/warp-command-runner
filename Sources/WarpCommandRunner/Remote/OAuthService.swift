@@ -37,8 +37,8 @@ actor OAuthService {
         }
     }
 
-    static let accessTTL: TimeInterval = 3600
-    static let refreshTTL: TimeInterval = 30 * 24 * 3600
+    static let accessTTL: TimeInterval = 24 * 3600
+    static let refreshTTL: TimeInterval = 365 * 24 * 3600
 
     struct Store: Codable, Sendable {
         var clients: [Client] = []
