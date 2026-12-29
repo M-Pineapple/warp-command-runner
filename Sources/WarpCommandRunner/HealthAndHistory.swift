@@ -141,7 +141,7 @@ func handleListRecentCommands(params: CallTool.Parameters, logger: Logger) async
 // MARK: - Self Check / Health Check Tool
 
 /// Handle self_check tool - comprehensive health verification
-func handleSelfCheck(params: CallTool.Parameters, logger: Logger) async -> CallTool.Result {
+func handleSelfCheck(params: CallTool.Parameters, logger: Logger, config: Configuration? = nil) async -> CallTool.Result {
     logger.info("Running health check...")
     
     var checks: [(name: String, status: String, detail: String)] = []
@@ -150,12 +150,26 @@ func handleSelfCheck(params: CallTool.Parameters, logger: Logger) async -> CallT
     
     // 1. Configuration Check
     let configManager = ConfigurationManager(logger: logger)
+    let effectiveConfig = config ?? configManager.current
     let configErrors = configManager.validate()
     if configErrors.isEmpty {
         checks.append(("Configuration", "✅", "Valid (loaded from \(ConfigurationManager.configDirectoryPath))"))
     } else {
         checks.append(("Configuration", "⚠️", "\(configErrors.count) issue(s): \(configErrors.first ?? "unknown")"))
         warnings += 1
+    }
+
+    // 1b. Safety Profile Check
+    do {
+        let safetyProfile = try effectiveConfig.resolveSafetyProfile()
+        checks.append((
+            "Safety Profile",
+            "✅",
+            "\(safetyProfile.name) (\(safetyProfile.readOnly ? "read-only" : "standard/custom"))"
+        ))
+    } catch {
+        checks.append(("Safety Profile", "❌", error.localizedDescription))
+        errors += 1
     }
     
     // 2. Database Check
@@ -167,7 +181,7 @@ func handleSelfCheck(params: CallTool.Parameters, logger: Logger) async -> CallT
     // 3. Execution Mode & Terminal Check
     let activeMode: ExecutionMode?
     do {
-        let resolved = try configManager.current.resolveExecutionMode()
+        let resolved = try effectiveConfig.resolveExecutionMode()
         activeMode = resolved
         checks.append((
             "Execution Mode",

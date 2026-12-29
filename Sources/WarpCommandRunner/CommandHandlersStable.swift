@@ -85,10 +85,13 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
         fullCommand = "cd \"\(escapeForDoubleQuotedShell(dir))\" && \(commandString)"
     }
 
-    if config.isCommandBlocked(commandString) || config.isCommandBlocked(fullCommand) {
-        logger.warning("Blocked command attempted: \(fullCommand)")
+    if config.isCommandBlocked(commandString) || config.isCommandBlocked(fullCommand, checkAllowlist: false) {
+        let reason = config.commandDenialReason(commandString)
+            ?? config.commandDenialReason(fullCommand, checkAllowlist: false)
+            ?? "This command matches a blocked pattern."
+        logger.warning("Blocked command attempted: \(fullCommand) — \(reason)")
         return CallTool.Result(
-            content: [.text("🚫 Command blocked by security policy. This command matches a blocked pattern.")],
+            content: [.text("🚫 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }

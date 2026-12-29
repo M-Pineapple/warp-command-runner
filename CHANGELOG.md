@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Declarative command safety profiles via `--profile <name>`, `WCR_PROFILE`, or `security.profile` in `config.json`, including built-in `standard` and `read-only` profiles, custom JSON profiles under `<WCR_HOME>/safety-profiles/<name>.json` (with `extends`, `readOnly`, allowlist/denylist commands & regexes, and `allowedTools`/`deniedTools`), `security.allowedPatterns`, and profile-aware MCP `Tool.Annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) ([#28](https://github.com/M-Pineapple/warp-command-runner/issues/28)).
+
+### Security
+
+- SSH execution now validates `host`, `username`, and `port`, passes `-l <username> -- <host>` to prevent OpenSSH option injection, and single-quotes `defaultDirectory` before remote `cd --` interpolation ([#33](https://github.com/M-Pineapple/warp-command-runner/issues/33)).
+- OAuth token store persistence (`oauth-store.json`) and headless output JSON writes now create temporary files directly with mode `0600` (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`), `fchmod`, `fsync`, and atomic `rename(2)` ([#35](https://github.com/M-Pineapple/warp-command-runner/issues/35)).
+- `remote-audit.log` is now created directly with mode `0600` using `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW` ([#36](https://github.com/M-Pineapple/warp-command-runner/issues/36)).
+
+### Fixed
+
+- `save_ssh_profile` (and `ssh_execute`) now accept numeric and string `port` arguments via `intArgument` and reject out-of-range ports outside `1...65535` ([#34](https://github.com/M-Pineapple/warp-command-runner/issues/34)).
+- `add_file_watch` now parses numeric `debounce_seconds` via `doubleArgument`, validating finite non-negative values; `WarpLaunchConfig` now interpolates `AppIdentity.version` in the header comment, quotes leading `-`/`:`, trailing `:`, and `...`, and escapes `\r`/CRLF/control scalars via Unicode scalars ([#36](https://github.com/M-Pineapple/warp-command-runner/issues/36)).
+
 ## [8.1.1] - 2026-12-19
 
 ### Fixed

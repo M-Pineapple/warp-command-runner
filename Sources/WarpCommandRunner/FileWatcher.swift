@@ -415,7 +415,7 @@ func parseFileWatchRule(from arguments: [String: Value]) -> Result<FileWatcher.W
 }
 
 /// Add a file watcher rule
-func handleAddFileWatch(params: CallTool.Parameters, logger: Logger) async -> CallTool.Result {
+func handleAddFileWatch(params: CallTool.Parameters, logger: Logger, config: Configuration = .default) async -> CallTool.Result {
     guard let arguments = params.arguments else {
         return CallTool.Result(
             content: [.text("❌ Missing required parameters: 'path' and 'command'")],
@@ -430,6 +430,14 @@ func handleAddFileWatch(params: CallTool.Parameters, logger: Logger) async -> Ca
     case .failure(let error):
         return CallTool.Result(
             content: [.text(error.message)],
+            isError: true
+        )
+    }
+    if config.isCommandBlocked(rule.command) {
+        let reason = config.commandDenialReason(rule.command) ?? "This command matches a blocked pattern."
+        logger.warning("Blocked file watch command: \(rule.command) — \(reason)")
+        return CallTool.Result(
+            content: [.text("🚫 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }

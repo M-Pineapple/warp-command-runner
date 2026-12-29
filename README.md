@@ -660,6 +660,9 @@ The configuration file is located at `~/.warp-command-runner/config.json`:
     "fallbackOrder": ["Warp", "WarpPreview", "iTerm", "Terminal"]
   },
   "security": {
+    "profile": "standard",
+    "allowedCommands": [],
+    "allowedPatterns": [],
     "blockedCommands": ["rm -rf /", "format"],
     "maxCommandLength": 1000
   },
@@ -689,6 +692,14 @@ The configuration file is located at `~/.warp-command-runner/config.json`:
   }
 }
 ```
+
+### Command safety profiles
+
+Select a profile via `--profile <name>`, `WCR_PROFILE=<name>`, or `security.profile` in `config.json` (precedence: CLI flag > env var > config file > `"standard"`):
+
+- **`standard`** (default) — enforces `blockedCommands`, `blockedPatterns`, and built-in destructive-delete guards. Adding entries to `security.allowedCommands` or `security.allowedPatterns` turns on allowlist checking for shell commands.
+- **`read-only`** — restricts shell execution to a curated inspection allowlist (`git status`, `git diff`, `git log`, `ls`, `rg`, `find`, `swift test`, etc.), blocks shell command substitution / redirection / mutating flags (e.g. `find -delete`, `git -c`, `sort -o`), refuses mutating tools, and flips shell tool MCP annotations (`readOnlyHint: true`, `destructiveHint: false`).
+- **Custom profiles** — place `<WCR_HOME>/safety-profiles/<name>.json` with optional `description`, `extends` (`"standard"` or `"read-only"`), `readOnly`, `allowedCommands`, `allowedPatterns`, `deniedCommands`, `deniedPatterns`, `allowedTools`, and `deniedTools`. Denylist rules always override allowlists, and an unresolvable profile fails closed.
 
 Templates are stored separately at `~/.warp-command-runner/templates.json`.
 Workspace profiles are stored at `~/.warp-command-runner/profiles.json`.

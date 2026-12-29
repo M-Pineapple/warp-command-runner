@@ -372,8 +372,9 @@ func handleSSHExecute(
 
     // Security: apply blocked-command checks to remote commands too
     if config.isCommandBlocked(command) {
+        let reason = config.commandDenialReason(command) ?? command
         return CallTool.Result(
-            content: [.text("🛑 Command blocked by security policy: \(command)")],
+            content: [.text("🛑 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }
