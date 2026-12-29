@@ -298,8 +298,7 @@ private func executeCommandHeadless(
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         if let jsonData = try? encoder.encode(execResult) {
-            try? jsonData.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outputPath)
+            try? SecureFileIO.writeAtomicallyOwnerOnly(jsonData, to: URL(fileURLWithPath: outputPath))
         }
 
         _ = DatabaseManager.shared.updateCommand(

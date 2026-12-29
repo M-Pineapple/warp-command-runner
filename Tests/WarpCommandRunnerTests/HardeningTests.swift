@@ -256,3 +256,58 @@ final class SSHHardeningTests: XCTestCase {
         }
     }
 }
+
+final class SecureFileIOTests: XCTestCase {
+
+    func testWriteAtomicallyOwnerOnlyCreatesAndOverwritesWith0600AndNoLeftoverTemp() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-secio-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dir.appendingPathComponent("oauth-store.json")
+        try SecureFileIO.writeAtomicallyOwnerOnly(Data("{\"first\":1}".utf8), to: target)
+
+        let firstAttrs = try FileManager.default.attributesOfItem(atPath: target.path)
+        XCTAssertEqual((firstAttrs[.posixPermissions] as? Int).map { $0 & 0o777 }, 0o600)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "{\"first\":1}")
+
+        // Atomic overwrite retains 0600 and new content
+        try SecureFileIO.writeAtomicallyOwnerOnly(Data("{\"second\":2}".utf8), to: target)
+        let secondAttrs = try FileManager.default.attributesOfItem(atPath: target.path)
+        XCTAssertEqual((secondAttrs[.posixPermissions] as? Int).map { $0 & 0o777 }, 0o600)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "{\"second\":2}")
+
+        // No leftover temp sibling files
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertEqual(entries, ["oauth-store.json"])
+    }
+
+    func testWriteAtomicallyOwnerOnlyReplacesSymlinkWithoutModifyingTarget() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-secio-sym-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let victim = dir.appendingPathComponent("victim.txt")
+        try "original".write(to: victim, atomically: true, encoding: .utf8)
+
+        let link = dir.appendingPathComponent("store.json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: victim)
+
+        try SecureFileIO.writeAtomicallyOwnerOnly(Data("replacement".utf8), to: link)
+
+        // Victim file must be untouched
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "original")
+        // Destination path must now be a regular 0600 file containing replacement data
+        let attrs = try FileManager.default.attributesOfItem(atPath: link.path)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeRegular)
+        XCTAssertEqual((attrs[.posixPermissions] as? Int).map { $0 & 0o777 }, 0o600)
+        XCTAssertEqual(try String(contentsOf: link, encoding: .utf8), "replacement")
+    }
+
+    func testOAuthServiceUsesSecureFileIOAtomically() throws {
+        let src = try RemoteHTTPBindPinTests.loadPinnedSource("Sources/WarpCommandRunner/Remote/OAuthService.swift")
+        XCTAssertTrue(src.contains("SecureFileIO.writeAtomicallyOwnerOnly"))
+        XCTAssertFalse(src.contains("data.write(to: storeURL"))
+        XCTAssertFalse(src.contains("setAttributes([.posixPermissions: 0o600]"))
+    }
+}

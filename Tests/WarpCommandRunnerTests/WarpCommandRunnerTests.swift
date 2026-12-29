@@ -760,6 +760,21 @@ final class OAuthCryptoTests: XCTestCase {
             // expected
         }
     }
+
+    func testOAuthStoreCreatedWithOwnerOnlyPermissions() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-oauth-perm-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent("oauth-store.json")
+        let oauth = OAuthService(issuer: "https://mcp.example.com", storeURL: storeURL)
+        _ = try await oauth.register(
+            clientName: "perm-test",
+            redirectURIs: ["https://chatgpt.com/connector/oauth/callback"]
+        )
+        let attrs = try FileManager.default.attributesOfItem(atPath: storeURL.path)
+        let mode = (attrs[.posixPermissions] as? Int) ?? 0
+        XCTAssertEqual(mode & 0o777, 0o600)
+    }
 }
 
 private final class PairingCapture: @unchecked Sendable {

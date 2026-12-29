@@ -235,15 +235,10 @@ actor OAuthService {
     }
 
     private func persist() throws {
-        try FileManager.default.createDirectory(
-            at: storeURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(store)
-        try data.write(to: storeURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+        try SecureFileIO.writeAtomicallyOwnerOnly(data, to: storeURL)
     }
 }
 
