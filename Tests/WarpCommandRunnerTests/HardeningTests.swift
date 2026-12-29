@@ -311,3 +311,142 @@ final class SecureFileIOTests: XCTestCase {
         XCTAssertFalse(src.contains("setAttributes([.posixPermissions: 0o600]"))
     }
 }
+
+final class FileWatcherParsingTests: XCTestCase {
+
+    func testParseFileWatchRuleAcceptsNumericAndStringDebounceAndDefaultsToTwo() throws {
+        let dbl = try parseFileWatchRule(from: [
+            "path": .string("/tmp"),
+            "command": .string("swift test"),
+            "debounce_seconds": .double(0.5),
+        ]).get()
+        XCTAssertEqual(dbl.debounceSeconds, 0.5)
+
+        let intVal = try parseFileWatchRule(from: [
+            "path": .string("/tmp"),
+            "command": .string("swift test"),
+            "debounce_seconds": .int(5),
+        ]).get()
+        XCTAssertEqual(intVal.debounceSeconds, 5.0)
+
+        let strVal = try parseFileWatchRule(from: [
+            "path": .string("/tmp"),
+            "command": .string("swift test"),
+            "debounce_seconds": .string("1.25"),
+        ]).get()
+        XCTAssertEqual(strVal.debounceSeconds, 1.25)
+
+        let defaultVal = try parseFileWatchRule(from: [
+            "path": .string("/tmp"),
+            "command": .string("swift test"),
+        ]).get()
+        XCTAssertEqual(defaultVal.debounceSeconds, 2.0)
+    }
+
+    func testParseFileWatchRuleRejectsNegativeAndNonNumericDebounce() {
+        for bad: Value in [.double(-1.0), .int(-3), .string("abc"), .bool(true)] {
+            let result = parseFileWatchRule(from: [
+                "path": .string("/tmp"),
+                "command": .string("swift test"),
+                "debounce_seconds": bad,
+            ])
+            if case .success = result {
+                XCTFail("Expected invalid debounce_seconds failure for \(bad)")
+            }
+        }
+    }
+
+    #if os(macOS)
+    func testHandleAddFileWatchHonoursNumericDebounce() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-watch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logger = Logger(label: "test.watch")
+        let res = await handleAddFileWatch(
+            params: CallTool.Parameters(
+                name: "add_file_watch",
+                arguments: [
+                    "path": .string(dir.path),
+                    "command": .string("echo hi"),
+                    "debounce_seconds": .double(0.75),
+                ]
+            ),
+            logger: logger
+        )
+        XCTAssertEqual(res.isError, false)
+        if case .text(let body, _, _)? = res.content.first {
+            XCTAssertTrue(body.contains("Debounce: 0.75s"), body)
+        }
+        await FileWatcher.shared.removeAll()
+    }
+    #endif
+}
+
+final class WarpLaunchConfigTests: XCTestCase {
+
+    func testRenderUsesAppIdentityVersion() {
+        let profile = WorkspaceProfile(
+            name: "demo",
+            directory: "/tmp/demo",
+            defaultCommands: ["swift test"],
+            environmentVars: [:],
+            terminalPreference: "Warp",
+            createdAt: Date(),
+            lastUsed: Date()
+        )
+        let yaml = WarpLaunchConfig.render(profile: profile)
+        XCTAssertTrue(yaml.contains("v\(AppIdentity.version)"), yaml)
+        XCTAssertFalse(yaml.contains("v6.0"), yaml)
+    }
+
+    func testYamlScalarQuotesEdgeCasesAndEscapesCRLF() {
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("normal-value"), "normal-value")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("-flag"), "\"-flag\"")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("---"), "\"---\"")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("..."), "\"...\"")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar(":key"), "\":key\"")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("key:"), "\"key:\"")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("a\rb"), "\"a\\rb\"")
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("a\r\nb"), "\"a\\r\\nb\"")
+        XCTAssertFalse(WarpLaunchConfig.yamlScalar("a\r\nb").contains("\r"))
+        XCTAssertFalse(WarpLaunchConfig.yamlScalar("a\r\nb").contains("\n"))
+        XCTAssertEqual(WarpLaunchConfig.yamlScalar("a\u{00}b"), "\"a\\u0000b\"")
+    }
+}
+
+final class RemoteAuditLogTests: XCTestCase {
+
+    func testAppendCreates0600PreservesLinesAndRefusesSymlink() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-audit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logURL = dir.appendingPathComponent("remote-audit.log")
+        RemoteAuditLog.append(tool: "execute_pipeline", allowed: true, detail: "first", to: logURL)
+        let attrs1 = try FileManager.default.attributesOfItem(atPath: logURL.path)
+        XCTAssertEqual((attrs1[.posixPermissions] as? Int).map { $0 & 0o777 }, 0o600)
+
+        RemoteAuditLog.append(tool: "ssh_execute", allowed: false, detail: "second", to: logURL)
+        let attrs2 = try FileManager.default.attributesOfItem(atPath: logURL.path)
+        XCTAssertEqual((attrs2[.posixPermissions] as? Int).map { $0 & 0o777 }, 0o600)
+        let lines = try String(contentsOf: logURL, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines[0].contains("first"))
+        XCTAssertTrue(lines[1].contains("second"))
+
+        // Refuses to follow a symlink (O_NOFOLLOW)
+        let victim = dir.appendingPathComponent("victim.log")
+        try "keep".write(to: victim, atomically: true, encoding: .utf8)
+        let link = dir.appendingPathComponent("link.log")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: victim)
+        RemoteAuditLog.append(tool: "test", allowed: true, detail: "should-not-write", to: link)
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "keep")
+    }
+
+    func testRemotePolicyUsesSecureFileIOAppendOwnerOnly() throws {
+        let src = try RemoteHTTPBindPinTests.loadPinnedSource("Sources/WarpCommandRunner/Remote/RemotePolicy.swift")
+        XCTAssertTrue(src.contains("SecureFileIO.appendOwnerOnly"))
+        XCTAssertFalse(src.contains("line.write(to: fileURL"))
+    }
+}

@@ -354,17 +354,19 @@ private func extensionsFromGlob(_ glob: String) -> [String]? {
     return cleaned.isEmpty ? nil : cleaned
 }
 
-/// Add a file watcher rule
-func handleAddFileWatch(params: CallTool.Parameters, logger: Logger) async -> CallTool.Result {
-    guard let arguments = params.arguments,
-          let pathValue = arguments["path"],
+/// Validation error returned by `parseFileWatchRule(from:)`.
+struct FileWatchArgumentError: Swift.Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Parse and validate `add_file_watch` arguments into a `WatchRule`.
+func parseFileWatchRule(from arguments: [String: Value]) -> Result<FileWatcher.WatchRule, FileWatchArgumentError> {
+    guard let pathValue = arguments["path"],
           case .string(let path) = pathValue,
           let commandValue = arguments["command"],
           case .string(let command) = commandValue else {
-        return CallTool.Result(
-            content: [.text("❌ Missing required parameters: 'path' and 'command'")],
-            isError: true
-        )
+        return .failure(FileWatchArgumentError(message: "❌ Missing required parameters: 'path' and 'command'"))
     }
 
     // Optional parameters.
@@ -383,9 +385,10 @@ func handleAddFileWatch(params: CallTool.Parameters, logger: Logger) async -> Ca
     }
 
     var debounce: Double = 2.0
-    if let debounceValue = arguments["debounce_seconds"],
-       case .string(let debounceStr) = debounceValue,
-       let d = Double(debounceStr) {
+    if let debounceValue = arguments["debounce_seconds"], debounceValue != .null {
+        guard let d = doubleArgument(debounceValue), d.isFinite, d >= 0 else {
+            return .failure(FileWatchArgumentError(message: "❌ Invalid 'debounce_seconds' parameter: expected a non-negative number."))
+        }
         debounce = d
     }
 
@@ -401,14 +404,40 @@ func handleAddFileWatch(params: CallTool.Parameters, logger: Logger) async -> Ca
         label = l
     }
 
-    let rule = FileWatcher.WatchRule(
+    return .success(FileWatcher.WatchRule(
         path: path,
         fileExtensions: extensions,
         command: command,
         workingDirectory: workDir,
         debounceSeconds: debounce,
         label: label
-    )
+    ))
+}
+
+/// Add a file watcher rule
+func handleAddFileWatch(params: CallTool.Parameters, logger: Logger) async -> CallTool.Result {
+    guard let arguments = params.arguments else {
+        return CallTool.Result(
+            content: [.text("❌ Missing required parameters: 'path' and 'command'")],
+            isError: true
+        )
+    }
+
+    let rule: FileWatcher.WatchRule
+    switch parseFileWatchRule(from: arguments) {
+    case .success(let parsed):
+        rule = parsed
+    case .failure(let error):
+        return CallTool.Result(
+            content: [.text(error.message)],
+            isError: true
+        )
+    }
+    let path = rule.path
+    let extensions = rule.fileExtensions
+    let command = rule.command
+    let debounce = rule.debounceSeconds
+    let label = rule.label
 
     do {
         let created = try await FileWatcher.shared.addWatch(rule)
