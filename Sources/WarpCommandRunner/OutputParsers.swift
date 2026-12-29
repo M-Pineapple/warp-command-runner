@@ -23,8 +23,9 @@ func handleExecuteAndParse(params: CallTool.Parameters, logger: Logger, config: 
 
     // Security check
     if config.isCommandBlocked(commandString) {
+        let reason = config.commandDenialReason(commandString) ?? "This command matches a blocked pattern."
         return CallTool.Result(
-            content: [.text("🚫 Command blocked by security policy.")],
+            content: [.text("🚫 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }

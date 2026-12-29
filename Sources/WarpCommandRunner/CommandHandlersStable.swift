@@ -85,10 +85,13 @@ func handleExecuteCommandV2NoMonitoring(params: CallTool.Parameters, logger: Log
         fullCommand = "cd \"\(escapeForDoubleQuotedShell(dir))\" && \(commandString)"
     }
 
-    if config.isCommandBlocked(commandString) || config.isCommandBlocked(fullCommand) {
-        logger.warning("Blocked command attempted: \(fullCommand)")
+    if config.isCommandBlocked(commandString) || config.isCommandBlocked(fullCommand, checkAllowlist: false) {
+        let reason = config.commandDenialReason(commandString)
+            ?? config.commandDenialReason(fullCommand, checkAllowlist: false)
+            ?? "This command matches a blocked pattern."
+        logger.warning("Blocked command attempted: \(fullCommand) — \(reason)")
         return CallTool.Result(
-            content: [.text("🚫 Command blocked by security policy. This command matches a blocked pattern.")],
+            content: [.text("🚫 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }
@@ -298,8 +301,7 @@ private func executeCommandHeadless(
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         if let jsonData = try? encoder.encode(execResult) {
-            try? jsonData.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outputPath)
+            try? SecureFileIO.writeAtomicallyOwnerOnly(jsonData, to: URL(fileURLWithPath: outputPath))
         }
 
         _ = DatabaseManager.shared.updateCommand(

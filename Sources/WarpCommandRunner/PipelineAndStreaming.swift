@@ -110,10 +110,13 @@ func handleExecutePipeline(params: CallTool.Parameters, logger: Logger, config: 
     // Same policy as execute_command: check each step and its cd prefix.
     for step in steps {
         let full = step.workingDirectory.map { "cd \"\($0)\" && \(step.command)" } ?? step.command
-        if config.isCommandBlocked(step.command) || config.isCommandBlocked(full) {
-            logger.warning("Blocked pipeline step: \(step.command)")
+        if config.isCommandBlocked(step.command) || config.isCommandBlocked(full, checkAllowlist: false) {
+            let reason = config.commandDenialReason(step.command)
+                ?? config.commandDenialReason(full, checkAllowlist: false)
+                ?? "This command matches a blocked pattern."
+            logger.warning("Blocked pipeline step: \(step.command) — \(reason)")
             return CallTool.Result(
-                content: [.text("🚫 Pipeline step blocked by security policy.")],
+                content: [.text("🚫 Pipeline step blocked by security policy: \(reason)")],
                 isError: true
             )
         }
@@ -389,10 +392,13 @@ func handleExecuteWithStreaming(params: CallTool.Parameters, logger: Logger, con
     let maxDuration: Int = max(intArgument(arguments["max_duration"]) ?? 120, 1)
     
     let streamFull = workingDirectory.map { "cd \"\(escapeForDoubleQuotedShell($0))\" && \(commandString)" } ?? commandString
-    if config.isCommandBlocked(commandString) || config.isCommandBlocked(streamFull) {
-        logger.warning("Blocked streaming command: \(commandString)")
+    if config.isCommandBlocked(commandString) || config.isCommandBlocked(streamFull, checkAllowlist: false) {
+        let reason = config.commandDenialReason(commandString)
+            ?? config.commandDenialReason(streamFull, checkAllowlist: false)
+            ?? "This command matches a blocked pattern."
+        logger.warning("Blocked streaming command: \(commandString) — \(reason)")
         return CallTool.Result(
-            content: [.text("🚫 Command blocked by security policy.")],
+            content: [.text("🚫 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }

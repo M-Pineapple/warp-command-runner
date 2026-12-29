@@ -43,20 +43,9 @@ enum RemoteAuditLog {
         AppPaths.configDirectory.appendingPathComponent("remote-audit.log")
     }
 
-    static func append(tool: String, allowed: Bool, detail: String) {
+    static func append(tool: String, allowed: Bool, detail: String, to url: URL = RemoteAuditLog.fileURL) {
         let ts = ISO8601DateFormatter().string(from: Date())
         let line = "\(ts)\t\(allowed ? "allow" : "deny")\t\(tool)\t\(detail.replacingOccurrences(of: "\n", with: " "))\n"
-        let path = fileURL.path
-        if let handle = FileHandle(forWritingAtPath: path) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(line.utf8))
-        } else {
-            try? line.write(to: fileURL, atomically: true, encoding: .utf8)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: path
-            )
-        }
+        try? SecureFileIO.appendOwnerOnly(Data(line.utf8), to: url, mode: 0o600)
     }
 }

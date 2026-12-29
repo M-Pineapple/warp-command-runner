@@ -57,7 +57,9 @@ public struct Configuration: Codable {
     }
     
     public struct Security: Codable {
+        public var profile: String = SafetyProfile.standardName
         public var allowedCommands: [String] = []
+        public var allowedPatterns: [String] = []
         public var blockedCommands: [String] = [
             "rm -rf /",
             ":(){ :|:& };:",
@@ -79,6 +81,25 @@ public struct Configuration: Codable {
             "pod trunk push"
         ]
         public var maxCommandLength: Int = 1000
+
+        public init() {}
+
+        public init(from decoder: Decoder) throws {
+            let defaults = Security()
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? defaults.profile
+            self.allowedCommands = try c.decodeIfPresent([String].self, forKey: .allowedCommands) ?? defaults.allowedCommands
+            self.allowedPatterns = try c.decodeIfPresent([String].self, forKey: .allowedPatterns) ?? defaults.allowedPatterns
+            self.blockedCommands = try c.decodeIfPresent([String].self, forKey: .blockedCommands) ?? defaults.blockedCommands
+            self.blockedPatterns = try c.decodeIfPresent([String].self, forKey: .blockedPatterns) ?? defaults.blockedPatterns
+            self.requireConfirmation = try c.decodeIfPresent([String].self, forKey: .requireConfirmation) ?? defaults.requireConfirmation
+            self.maxCommandLength = try c.decodeIfPresent(Int.self, forKey: .maxCommandLength) ?? defaults.maxCommandLength
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case profile, allowedCommands, allowedPatterns
+            case blockedCommands, blockedPatterns, requireConfirmation, maxCommandLength
+        }
     }
     
     public struct Output: Codable {
@@ -161,6 +182,8 @@ public struct Configuration: Codable {
     public var remote: Remote = Remote()
     public var port: Int = 9876
     public var autoUpdate: Bool = true
+    /// Runtime-resolved safety profile (excluded from CodingKeys / config.json).
+    public var activeSafetyProfile: SafetyProfile? = nil
 
     /// Default configuration
     public static var `default`: Configuration {
@@ -304,6 +327,21 @@ public class ConfigurationManager {
         if configuration.security.maxCommandLength < 10 {
             errors.append("Maximum command length must be at least 10 characters")
         }
+        do {
+            _ = try configuration.resolveSafetyProfile()
+        } catch {
+            errors.append("Safety profile error: \(error.localizedDescription)")
+        }
+        for pattern in configuration.security.blockedPatterns {
+            if (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)) == nil {
+                errors.append("Invalid security.blockedPatterns regex: '\(pattern)'")
+            }
+        }
+        for pattern in configuration.security.allowedPatterns {
+            if (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)) == nil {
+                errors.append("Invalid security.allowedPatterns regex: '\(pattern)'")
+            }
+        }
         
         // Validate output
         if configuration.output.captureTimeout < 1 {
@@ -364,31 +402,44 @@ public class ConfigurationManager {
 
 /// Extension for accessing configuration in command handlers
 extension Configuration {
-    /// Check if a command is blocked
-    public func isCommandBlocked(_ rawCommand: String) -> Bool {
-        // Collapse whitespace runs so "rm  -rf /" matches "rm -rf /".
-        let command = rawCommand.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        if Self.isRecursiveForceRemoveOfRoot(command) {
-            return true
+    /// Resolve effective safety profile: `--profile` arg > `WCR_PROFILE` env > `config.security.profile`.
+    public func resolveSafetyProfile(
+        argument: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        profilesDirectory: URL = SafetyProfile.profilesDirectory()
+    ) throws -> SafetyProfile {
+        if let arg = argument?.trimmingCharacters(in: .whitespacesAndNewlines), !arg.isEmpty {
+            return try SafetyProfile.resolve(name: arg, profilesDirectory: profilesDirectory)
         }
-        // Check exact matches
-        for blocked in security.blockedCommands {
-            if command.contains(blocked) {
-                return true
+        if let env = environment["WCR_PROFILE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+            return try SafetyProfile.resolve(name: env, profilesDirectory: profilesDirectory)
+        }
+        if let active = activeSafetyProfile {
+            return active
+        }
+        return try SafetyProfile.resolve(name: security.profile, profilesDirectory: profilesDirectory)
+    }
+
+    /// Evaluate a command against blocklists, profile denylist, and (when `checkAllowlist`
+    /// is true) read-only hazard guards and allowlist rules. Fails closed if the configured
+    /// safety profile cannot be resolved.
+    public func commandDenialReason(_ rawCommand: String, checkAllowlist: Bool = true) -> String? {
+        let profile: SafetyProfile
+        if let active = activeSafetyProfile {
+            profile = active
+        } else {
+            do {
+                profile = try SafetyProfile.resolve(name: security.profile)
+            } catch {
+                return "Command blocked: \(error.localizedDescription)"
             }
         }
-        
-        // Check patterns
-        for pattern in security.blockedPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                let range = NSRange(location: 0, length: command.utf16.count)
-                if regex.firstMatch(in: command, options: [], range: range) != nil {
-                    return true
-                }
-            }
-        }
-        
-        return false
+        return profile.evaluateCommand(rawCommand, security: security, checkAllowlist: checkAllowlist)
+    }
+
+    /// Check if a command is blocked by security policy or the active safety profile.
+    public func isCommandBlocked(_ rawCommand: String, checkAllowlist: Bool = true) -> Bool {
+        return commandDenialReason(rawCommand, checkAllowlist: checkAllowlist) != nil
     }
     
     /// Built-in check for destructive deletes aimed at `/` or the home folder:

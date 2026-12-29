@@ -86,6 +86,9 @@ struct WarpCommandRunner: AsyncParsableCommand {
     @Option(name: .long, help: "Loopback port for --http (default: config remote.listenPort)")
     var httpPort: Int?
 
+    @Option(name: .long, help: "Command safety profile: standard, read-only, or a custom profile name in WCR_HOME/safety-profiles/")
+    var profile: String?
+
     @Flag(name: .customLong("install-agent"), help: "Install a user LaunchAgent that runs --http at login")
     var installAgent: Bool = false
 
@@ -125,7 +128,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
         
         // Load configuration
         let configManager = ConfigurationManager(logger: logger)
-        let config = configManager.current
+        var config = configManager.current
 
         // Bound database growth: prune command history + analytics past the
         // configured retention window and reclaim space. (These cleanup paths
@@ -133,7 +136,14 @@ struct WarpCommandRunner: AsyncParsableCommand {
         DatabaseManager.shared.performStartupMaintenance(retentionDays: config.history.retentionDays)
         
         if validateConfig {
-            let errors = configManager.validate()
+            var errors = configManager.validate()
+            if let cliProfile = profile {
+                do {
+                    _ = try config.resolveSafetyProfile(argument: cliProfile)
+                } catch {
+                    errors.append("Safety profile error: \(error.localizedDescription)")
+                }
+            }
             if errors.isEmpty {
                 print("✅ Configuration is valid")
             } else {
@@ -169,14 +179,25 @@ struct WarpCommandRunner: AsyncParsableCommand {
             return
         }
 
+        let activeSafetyProfile: SafetyProfile
+        do {
+            activeSafetyProfile = try config.resolveSafetyProfile(argument: profile)
+        } catch {
+            FileHandle.standardError.write(Data(("Invalid safety profile: \(error.localizedDescription)\n").utf8))
+            throw ExitCode.failure
+        }
+        config.activeSafetyProfile = activeSafetyProfile
+        let runtimeConfig = config
+
         let httpMode = http
-        let allowKeystrokeTools = config.remote.allowKeystrokeTools
-        let listenPort = httpPort ?? config.remote.listenPort
+        let allowKeystrokeTools = runtimeConfig.remote.allowKeystrokeTools
+        let listenPort = httpPort ?? runtimeConfig.remote.listenPort
         
         if verbose {
             logger.info("Starting Warp Command Runner MCP Server v\(Self.version)...")
             logger.info("Two-way communication: ENABLED")
             logger.info("Configuration loaded from: \(ConfigurationManager.configDirectoryPath)")
+            logger.info("Safety profile: \(activeSafetyProfile.name)\(activeSafetyProfile.readOnly ? " (read-only)" : "")")
         }
 
         // Create the MCP server
@@ -195,7 +216,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
         // Add tool handlers
         await server.withMethodHandler(ListTools.self) { _ in
             logger.debug("Listing available tools")
-            return ListTools.Result(tools: registeredMCPTools())
+            return ListTools.Result(tools: registeredMCPTools(safetyProfile: activeSafetyProfile))
         }
 
         await server.withMethodHandler(CallTool.self) { params in
@@ -205,6 +226,16 @@ struct WarpCommandRunner: AsyncParsableCommand {
                     RemoteAuditLog.append(tool: params.name, allowed: false, detail: "keystroke-gated")
                     return CallTool.Result(content: [.text(denial)], isError: true)
                 }
+            }
+
+            if let safetyDenial = activeSafetyProfile.toolDenialReason(for: params.name) {
+                if httpMode {
+                    RemoteAuditLog.append(tool: params.name, allowed: false, detail: "safety-profile:\(activeSafetyProfile.name)")
+                }
+                return CallTool.Result(content: [.text("🚫 \(safetyDenial)")], isError: true)
+            }
+
+            if httpMode {
                 RemoteAuditLog.append(
                     tool: params.name,
                     allowed: true,
@@ -221,23 +252,23 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 return try await handleSuggestCommand(params: params, logger: logger)
             case "execute_command":
                 // Use V2 without background monitoring to prevent crashes
-                return try await handleExecuteCommandV2NoMonitoring(params: params, logger: logger, config: config)
+                return try await handleExecuteCommandV2NoMonitoring(params: params, logger: logger, config: runtimeConfig)
             case "execute_with_auto_retrieve":
                 // Use enhanced auto-retrieve with progressive delays
-                return try await handleExecuteWithAutoRetrieveEnhanced(params: params, logger: logger, config: config)
+                return try await handleExecuteWithAutoRetrieveEnhanced(params: params, logger: logger, config: runtimeConfig)
             case "preview_command":
                 return await handlePreviewCommand(params: params, logger: logger)
             case "get_command_output":
                 return await handleGetCommandOutput(params: params, logger: logger)
             // NEW v4.0 TOOL HANDLERS
             case "execute_pipeline":
-                return try await handleExecutePipeline(params: params, logger: logger, config: config)
+                return try await handleExecutePipeline(params: params, logger: logger, config: runtimeConfig)
             case "execute_with_streaming":
-                return try await handleExecuteWithStreaming(params: params, logger: logger, config: config)
+                return try await handleExecuteWithStreaming(params: params, logger: logger, config: runtimeConfig)
             case "save_template":
                 return await handleSaveTemplate(params: params, logger: logger)
             case "run_template":
-                return try await handleRunTemplate(params: params, logger: logger, config: config)
+                return try await handleRunTemplate(params: params, logger: logger, config: runtimeConfig)
             case "list_templates":
                 return await handleListTemplates(params: params, logger: logger)
             case "delete_template":
@@ -246,7 +277,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
             case "list_recent_commands":
                 return await handleListRecentCommands(params: params, logger: logger)
             case "self_check":
-                return await handleSelfCheck(params: params, logger: logger)
+                return await handleSelfCheck(params: params, logger: logger, config: runtimeConfig)
             // NEW v5.0.0 TOOL HANDLERS — Clipboard
             case "copy_to_clipboard":
                 return await handleCopyToClipboard(params: params, logger: logger)
@@ -257,10 +288,10 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 return await handleSetNotificationPreference(params: params, logger: logger)
             // Environment Context
             case "get_environment_context":
-                return await handleGetEnvironmentContext(params: params, logger: logger, config: config)
+                return await handleGetEnvironmentContext(params: params, logger: logger, config: runtimeConfig)
             // Output Intelligence
             case "execute_and_parse":
-                return try await handleExecuteAndParse(params: params, logger: logger, config: config)
+                return try await handleExecuteAndParse(params: params, logger: logger, config: runtimeConfig)
             // Environment Snapshots
             case "capture_environment":
                 return await handleCaptureEnvironment(params: params, logger: logger)
@@ -279,7 +310,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
             case "open_terminal_tab":
                 return await handleOpenTerminalTab(params: params, logger: logger)
             case "send_to_session":
-                return await handleSendToSession(params: params, logger: logger)
+                return await handleSendToSession(params: params, logger: logger, config: runtimeConfig)
             case "list_sessions":
                 return await handleListSessions(params: params, logger: logger)
             case "close_session":
@@ -288,7 +319,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 return await handleCleanupSessions(params: params, logger: logger)
             // File Watching
             case "add_file_watch":
-                return await handleAddFileWatch(params: params, logger: logger)
+                return await handleAddFileWatch(params: params, logger: logger, config: runtimeConfig)
             case "remove_file_watch":
                 return await handleRemoveFileWatch(params: params, logger: logger)
             case "list_file_watches":
@@ -298,7 +329,7 @@ struct WarpCommandRunner: AsyncParsableCommand {
                 return await handleCheckInteractive(params: params, logger: logger)
             // SSH Execution
             case "ssh_execute":
-                return await handleSSHExecute(params: params, logger: logger, config: config)
+                return await handleSSHExecute(params: params, logger: logger, config: runtimeConfig)
             case "save_ssh_profile":
                 return await handleSaveSSHProfile(params: params, logger: logger)
             case "list_ssh_profiles":
@@ -546,8 +577,8 @@ func handleGetCommandOutput(params: CallTool.Parameters, logger: Logger) async -
 // createOutputCaptureScript and createAppleScript are now in TerminalUtilities.swift
 
 /// Tools advertised by `tools/list`. Tests inspect this same list.
-func registeredMCPTools() -> [Tool] {
-    [
+func registeredMCPTools(safetyProfile: SafetyProfile = .standard) -> [Tool] {
+    let tools: [Tool] = [
         Tool(
             name: "suggest_command",
             description: "Suggests a terminal command based on the user's request",
@@ -1297,4 +1328,9 @@ func registeredMCPTools() -> [Tool] {
             ])
         )
     ]
+    return tools.map { tool in
+        var annotated = tool
+        annotated.annotations = SafetyProfile.annotations(for: tool.name, safetyProfile: safetyProfile)
+        return annotated
+    }
 }

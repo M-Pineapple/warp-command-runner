@@ -396,7 +396,7 @@ func handleOpenTerminalTab(params: CallTool.Parameters, logger: Logger) async ->
 }
 
 /// Handle send_to_session tool
-func handleSendToSession(params: CallTool.Parameters, logger: Logger) async -> CallTool.Result {
+func handleSendToSession(params: CallTool.Parameters, logger: Logger, config: Configuration = .default) async -> CallTool.Result {
     guard let arguments = params.arguments,
           let nameValue = arguments["session_name"] ?? arguments["name"],
           case .string(let name) = nameValue,
@@ -404,6 +404,15 @@ func handleSendToSession(params: CallTool.Parameters, logger: Logger) async -> C
           case .string(let command) = commandValue else {
         return CallTool.Result(
             content: [.text("Missing required parameters: 'session_name' and 'command'")],
+            isError: true
+        )
+    }
+
+    if config.isCommandBlocked(command) {
+        let reason = config.commandDenialReason(command) ?? "This command matches a blocked pattern."
+        logger.warning("Blocked send_to_session command: \(command) — \(reason)")
+        return CallTool.Result(
+            content: [.text("🚫 Command blocked by security policy: \(reason)")],
             isError: true
         )
     }
