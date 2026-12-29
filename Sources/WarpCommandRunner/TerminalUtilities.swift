@@ -27,6 +27,12 @@ func escapeForDoubleQuotedShell(_ string: String) -> String {
         .replacingOccurrences(of: "`", with: "\\`")
 }
 
+/// Single-quote a string for POSIX sh/bash so every character is literal.
+/// Embedded single quotes are encoded as `'\''`.
+func singleQuoteForShell(_ string: String) -> String {
+    return "'" + string.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
 /// Create AppleScript for different terminal types
 func createAppleScript(for terminal: TerminalConfig.TerminalType, command: String) -> String {
     // All current callers pass internally-generated commands

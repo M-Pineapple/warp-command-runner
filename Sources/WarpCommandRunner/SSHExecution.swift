@@ -53,10 +53,9 @@ actor SSHProfileStore {
     private var profiles: [String: SSHProfile] = [:]
     private let profilesURL: URL
 
-    private init() {
-        let configDir = AppPaths.configDirectory
-        let url = configDir.appendingPathComponent("ssh_profiles.json")
-        self.profilesURL = url
+    init(profilesURL: URL = AppPaths.configDirectory.appendingPathComponent("ssh_profiles.json")) {
+        self.profilesURL = profilesURL
+        let url = profilesURL
 
         // Inline load to avoid actor-isolation warning from calling async method in init
         if FileManager.default.fileExists(atPath: url.path) {
@@ -128,6 +127,104 @@ actor SSHProfileStore {
 
 // MARK: - SSH Execution Core
 
+/// Validate an SSH username: non-empty, no leading '-', whitespace, or control chars.
+func validateSSHUsername(_ username: String) throws -> String {
+    guard !username.isEmpty,
+          !username.hasPrefix("-"),
+          !username.contains(where: { $0.isWhitespace }),
+          !username.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+        throw SSHError.invalidUsername(username)
+    }
+    return username
+}
+
+/// Validate an SSH hostname or IP: non-empty, no leading '-', '@', whitespace, or control chars.
+func validateSSHHost(_ host: String) throws -> String {
+    guard !host.isEmpty,
+          !host.hasPrefix("-"),
+          !host.contains("@"),
+          !host.contains(where: { $0.isWhitespace }),
+          !host.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+        throw SSHError.invalidHost(host)
+    }
+    return host
+}
+
+/// Validate an SSH port number is within TCP port bounds (1...65535).
+func validateSSHPort(_ port: Int) throws -> Int {
+    guard (1...65535).contains(port) else {
+        throw SSHError.invalidPort(port)
+    }
+    return port
+}
+
+/// Build the remote shell command string, safely single-quoting `defaultDirectory`
+/// when present so spaces, leading dashes, and shell metacharacters stay literal.
+func buildRemoteSSHCommand(command: String, defaultDirectory: String?) throws -> String {
+    guard let dir = defaultDirectory, !dir.isEmpty else {
+        return command
+    }
+    guard !dir.unicodeScalars.contains("\0") else {
+        throw SSHError.invalidDefaultDirectory(dir)
+    }
+    if dir == "~" {
+        return "cd -- ~ && \(command)"
+    } else if dir.hasPrefix("~/") {
+        return "cd -- ~/\(singleQuoteForShell(String(dir.dropFirst(2)))) && \(command)"
+    } else {
+        return "cd -- \(singleQuoteForShell(dir)) && \(command)"
+    }
+}
+
+/// Build OpenSSH argv with validated host/username/port and `--` end-of-options
+/// separator so target values can never be parsed as SSH options.
+func buildSSHArguments(
+    host: String,
+    username: String,
+    command: String,
+    port: Int = 22,
+    identityFile: String? = nil,
+    timeout: Int = 30,
+    verifyIdentityFileExists: Bool = true
+) throws -> [String] {
+    let validHost = try validateSSHHost(host)
+    let validUsername = try validateSSHUsername(username)
+    let validPort = try validateSSHPort(port)
+    let safeTimeout = max(timeout, 1)
+
+    var args: [String] = []
+
+    // Connection timeout
+    args += ["-o", "ConnectTimeout=\(safeTimeout)"]
+
+    // Accept new host keys automatically (don't hang on first connection)
+    args += ["-o", "StrictHostKeyChecking=accept-new"]
+
+    // Disable password auth — key-based only
+    args += ["-o", "BatchMode=yes"]
+
+    // Non-default port
+    if validPort != 22 {
+        args += ["-p", "\(validPort)"]
+    }
+
+    // Identity file
+    if let keyPath = identityFile {
+        let expanded = (keyPath as NSString).expandingTildeInPath
+        if verifyIdentityFileExists {
+            guard FileManager.default.fileExists(atPath: expanded) else {
+                throw SSHError.identityFileNotFound(keyPath)
+            }
+        }
+        args += ["-i", expanded]
+    }
+
+    // Separate user/host from options with `-l` and `--` to prevent option injection.
+    args += ["-l", validUsername, "--", validHost, command]
+
+    return args
+}
+
 /// Execute a command on a remote host via the system SSH binary.
 /// Returns stdout, stderr, and exit code.
 func executeSSHCommand(
@@ -140,37 +237,15 @@ func executeSSHCommand(
     logger: Logger
 ) async throws -> (output: String, error: String, exitCode: Int32) {
 
-    // Build SSH argument list
-    var args: [String] = []
-
-    // Connection timeout
-    args += ["-o", "ConnectTimeout=\(timeout)"]
-
-    // Accept new host keys automatically (don't hang on first connection)
-    args += ["-o", "StrictHostKeyChecking=accept-new"]
-
-    // Disable password auth — key-based only
-    args += ["-o", "BatchMode=yes"]
-
-    // Non-default port
-    if port != 22 {
-        args += ["-p", "\(port)"]
-    }
-
-    // Identity file
-    if let keyPath = identityFile {
-        let expanded = (keyPath as NSString).expandingTildeInPath
-        guard FileManager.default.fileExists(atPath: expanded) else {
-            throw SSHError.identityFileNotFound(keyPath)
-        }
-        args += ["-i", expanded]
-    }
-
-    // Target
-    args.append("\(username)@\(host)")
-
-    // Remote command
-    args.append(command)
+    let args = try buildSSHArguments(
+        host: host,
+        username: username,
+        command: command,
+        port: port,
+        identityFile: identityFile,
+        timeout: timeout,
+        verifyIdentityFileExists: true
+    )
 
     logger.info("SSH: Executing on \(username)@\(host):\(port) — \(command)")
 
@@ -204,6 +279,10 @@ enum SSHError: Swift.Error, LocalizedError {
     case missingParameters(String)
     case commandBlocked(String)
     case profileNotFound(String)
+    case invalidHost(String)
+    case invalidUsername(String)
+    case invalidPort(Int)
+    case invalidDefaultDirectory(String)
 
     var errorDescription: String? {
         switch self {
@@ -215,6 +294,14 @@ enum SSHError: Swift.Error, LocalizedError {
             return "Command blocked by security policy: \(cmd)"
         case .profileNotFound(let name):
             return "SSH profile not found: \(name)"
+        case .invalidHost(let host):
+            return "Invalid SSH host '\(host)': must be non-empty and cannot start with '-', or contain '@', whitespace, or control characters."
+        case .invalidUsername(let username):
+            return "Invalid SSH username '\(username)': must be non-empty and cannot start with '-', or contain whitespace or control characters."
+        case .invalidPort(let port):
+            return "Invalid SSH port \(port): must be between 1 and 65535."
+        case .invalidDefaultDirectory(let dir):
+            return "Invalid SSH default_directory '\(dir)': cannot contain NUL characters."
         }
     }
 }
@@ -222,7 +309,12 @@ enum SSHError: Swift.Error, LocalizedError {
 // MARK: - MCP Tool Handlers
 
 /// Execute a command on a remote host via SSH
-func handleSSHExecute(params: CallTool.Parameters, logger: Logger, config: Configuration) async -> CallTool.Result {
+func handleSSHExecute(
+    params: CallTool.Parameters,
+    logger: Logger,
+    config: Configuration,
+    store: SSHProfileStore = .shared
+) async -> CallTool.Result {
     guard let arguments = params.arguments else {
         return CallTool.Result(content: [.text("❌ Missing arguments")], isError: true)
     }
@@ -233,10 +325,11 @@ func handleSSHExecute(params: CallTool.Parameters, logger: Logger, config: Confi
     var port: Int = 22
     var identityFile: String?
     var timeout: Int = 30
+    var defaultDirectory: String? = nil
 
     // Check for profile-based connection
     if let profileValue = arguments["profile"], case .string(let profileName) = profileValue {
-        guard let profile = await SSHProfileStore.shared.getByName(profileName) else {
+        guard let profile = await store.getByName(profileName) else {
             return CallTool.Result(
                 content: [.text("❌ SSH profile not found: \(profileName)\nUse 'list_ssh_profiles' to see available profiles.")],
                 isError: true
@@ -246,7 +339,8 @@ func handleSSHExecute(params: CallTool.Parameters, logger: Logger, config: Confi
         username = profile.username
         port = profile.port
         identityFile = profile.identityFile
-        await SSHProfileStore.shared.markUsed(id: profile.id)
+        defaultDirectory = profile.defaultDirectory
+        await store.markUsed(id: profile.id)
     }
 
     // Direct parameters override profile values.
@@ -276,20 +370,17 @@ func handleSSHExecute(params: CallTool.Parameters, logger: Logger, config: Confi
         )
     }
 
-    // Prepend directory change if profile has a default directory
-    var remoteCommand = command
-    if let profileValue = arguments["profile"], case .string(let profileName) = profileValue,
-       let profile = await SSHProfileStore.shared.getByName(profileName),
-       let dir = profile.defaultDirectory {
-        remoteCommand = "cd \(dir) && \(command)"
-    }
-
     do {
+        let validHost = try validateSSHHost(finalHost)
+        let validUsername = try validateSSHUsername(finalUsername)
+        let validPort = try validateSSHPort(port)
+        let remoteCommand = try buildRemoteSSHCommand(command: command, defaultDirectory: defaultDirectory)
+
         let (stdout, stderr, exitCode) = try await executeSSHCommand(
-            host: finalHost,
-            username: finalUsername,
+            host: validHost,
+            username: validUsername,
             command: remoteCommand,
-            port: port,
+            port: validPort,
             identityFile: identityFile,
             timeout: timeout,
             logger: logger
@@ -299,7 +390,7 @@ func handleSSHExecute(params: CallTool.Parameters, logger: Logger, config: Confi
         var output = """
         \(statusIcon) SSH Command Result
         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-        Host: \(finalUsername)@\(finalHost):\(port)
+        Host: \(validUsername)@\(validHost):\(validPort)
         Command: \(command)
         Exit Code: \(exitCode)
 
@@ -325,13 +416,27 @@ func handleSSHExecute(params: CallTool.Parameters, logger: Logger, config: Confi
 }
 
 /// Save or update an SSH connection profile
-func handleSaveSSHProfile(params: CallTool.Parameters, logger: Logger) async -> CallTool.Result {
+func handleSaveSSHProfile(
+    params: CallTool.Parameters,
+    logger: Logger,
+    store: SSHProfileStore = .shared
+) async -> CallTool.Result {
     guard let arguments = params.arguments,
           let nameValue = arguments["name"], case .string(let name) = nameValue,
           let hostValue = arguments["host"], case .string(let host) = hostValue,
           let userValue = arguments["username"], case .string(let username) = userValue else {
         return CallTool.Result(
             content: [.text("❌ Missing required parameters: 'name', 'host', 'username'")],
+            isError: true
+        )
+    }
+
+    do {
+        _ = try validateSSHHost(host)
+        _ = try validateSSHUsername(username)
+    } catch {
+        return CallTool.Result(
+            content: [.text("❌ \(error.localizedDescription)")],
             isError: true
         )
     }
@@ -346,14 +451,14 @@ func handleSaveSSHProfile(params: CallTool.Parameters, logger: Logger) async -> 
     if let v = arguments["default_directory"], case .string(let s) = v { defaultDir = s }
 
     // Check if profile name already exists and update it
-    if let existing = await SSHProfileStore.shared.getByName(name) {
+    if let existing = await store.getByName(name) {
         var updated = existing
         updated.host = host
         updated.username = username
         updated.port = port
         updated.identityFile = identityFile
         updated.defaultDirectory = defaultDir
-        await SSHProfileStore.shared.save(updated)
+        await store.save(updated)
 
         return CallTool.Result(
             content: [.text("""
@@ -376,7 +481,7 @@ func handleSaveSSHProfile(params: CallTool.Parameters, logger: Logger) async -> 
         defaultDirectory: defaultDir
     )
 
-    await SSHProfileStore.shared.save(profile)
+    await store.save(profile)
 
     return CallTool.Result(
         content: [.text("""
