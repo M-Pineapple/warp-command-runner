@@ -123,4 +123,136 @@ final class SSHHardeningTests: XCTestCase {
         )
         XCTAssertEqual(badHost.isError, true)
     }
+
+    func testSaveSSHProfileParsesNumericAndStringPortsAndValidatesRange() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wcr-ssh-port-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent("ssh_profiles.json")
+        let store = SSHProfileStore(profilesURL: storeURL)
+
+        // Integer port persists and survives reload from disk
+        let savedInt = await handleSaveSSHProfile(
+            params: CallTool.Parameters(
+                name: "save_ssh_profile",
+                arguments: [
+                    "name": .string("int-port"),
+                    "host": .string("example.com"),
+                    "username": .string("alice"),
+                    "port": .int(2222),
+                ]
+            ),
+            logger: logger,
+            store: store
+        )
+        XCTAssertEqual(savedInt.isError, false)
+        let reloaded = SSHProfileStore(profilesURL: storeURL)
+        let reloadedProfile = await reloaded.getByName("int-port")
+        XCTAssertEqual(reloadedProfile?.port, 2222)
+
+        // Double and string ports
+        let savedDouble = await handleSaveSSHProfile(
+            params: CallTool.Parameters(
+                name: "save_ssh_profile",
+                arguments: [
+                    "name": .string("double-port"),
+                    "host": .string("example.com"),
+                    "username": .string("alice"),
+                    "port": .double(2200.0),
+                ]
+            ),
+            logger: logger,
+            store: store
+        )
+        XCTAssertEqual(savedDouble.isError, false)
+        let doubleProfile = await store.getByName("double-port")
+        XCTAssertEqual(doubleProfile?.port, 2200)
+
+        let savedString = await handleSaveSSHProfile(
+            params: CallTool.Parameters(
+                name: "save_ssh_profile",
+                arguments: [
+                    "name": .string("string-port"),
+                    "host": .string("example.com"),
+                    "username": .string("alice"),
+                    "port": .string("2201"),
+                ]
+            ),
+            logger: logger,
+            store: store
+        )
+        XCTAssertEqual(savedString.isError, false)
+        let stringProfile = await store.getByName("string-port")
+        XCTAssertEqual(stringProfile?.port, 2201)
+
+        // Updating an existing profile with a numeric port
+        let updatedInt = await handleSaveSSHProfile(
+            params: CallTool.Parameters(
+                name: "save_ssh_profile",
+                arguments: [
+                    "name": .string("int-port"),
+                    "host": .string("example.com"),
+                    "username": .string("alice"),
+                    "port": .int(2223),
+                ]
+            ),
+            logger: logger,
+            store: store
+        )
+        XCTAssertEqual(updatedInt.isError, false)
+        let updatedProfile = await store.getByName("int-port")
+        XCTAssertEqual(updatedProfile?.port, 2223)
+
+        // Omitting port defaults to 22
+        let defaultPort = await handleSaveSSHProfile(
+            params: CallTool.Parameters(
+                name: "save_ssh_profile",
+                arguments: [
+                    "name": .string("default-port"),
+                    "host": .string("example.com"),
+                    "username": .string("alice"),
+                ]
+            ),
+            logger: logger,
+            store: store
+        )
+        XCTAssertEqual(defaultPort.isError, false)
+        let defaultProfile = await store.getByName("default-port")
+        XCTAssertEqual(defaultProfile?.port, 22)
+
+        // Out-of-range and non-numeric ports fail explicitly
+        let badPorts: [Value] = [.int(0), .int(-1), .int(65536), .string("abc"), .bool(true)]
+        for badPort in badPorts {
+            let res = await handleSaveSSHProfile(
+                params: CallTool.Parameters(
+                    name: "save_ssh_profile",
+                    arguments: [
+                        "name": .string("bad-port"),
+                        "host": .string("example.com"),
+                        "username": .string("alice"),
+                        "port": badPort,
+                    ]
+                ),
+                logger: logger,
+                store: store
+            )
+            XCTAssertEqual(res.isError, true, "Expected invalid port error for \(badPort)")
+
+            let execRes = await handleSSHExecute(
+                params: CallTool.Parameters(
+                    name: "ssh_execute",
+                    arguments: [
+                        "host": .string("example.com"),
+                        "username": .string("alice"),
+                        "command": .string("uptime"),
+                        "port": badPort,
+                    ]
+                ),
+                logger: logger,
+                config: .default,
+                store: store
+            )
+            XCTAssertEqual(execRes.isError, true, "Expected ssh_execute invalid port error for \(badPort)")
+        }
+    }
 }

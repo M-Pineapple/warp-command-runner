@@ -348,7 +348,15 @@ func handleSSHExecute(
     // string-only parsing silently ignored numeric values).
     if let v = arguments["host"], case .string(let s) = v { host = s }
     if let v = arguments["username"], case .string(let s) = v { username = s }
-    if let p = intArgument(arguments["port"]) { port = p }
+    if let rawPort = arguments["port"], rawPort != .null {
+        guard let parsed = intArgument(rawPort), (1...65535).contains(parsed) else {
+            return CallTool.Result(
+                content: [.text("❌ Invalid 'port' parameter: must be an integer between 1 and 65535.")],
+                isError: true
+            )
+        }
+        port = parsed
+    }
     if let v = arguments["identity_file"], case .string(let s) = v { identityFile = s }
     if let t = intArgument(arguments["timeout"]) { timeout = t }
 
@@ -442,7 +450,15 @@ func handleSaveSSHProfile(
     }
 
     var port = 22
-    if let v = arguments["port"], case .string(let s) = v, let p = Int(s) { port = p }
+    if let rawPort = arguments["port"], rawPort != .null {
+        guard let parsed = intArgument(rawPort), (1...65535).contains(parsed) else {
+            return CallTool.Result(
+                content: [.text("❌ Invalid 'port' parameter: must be an integer between 1 and 65535.")],
+                isError: true
+            )
+        }
+        port = parsed
+    }
 
     var identityFile: String? = nil
     if let v = arguments["identity_file"], case .string(let s) = v { identityFile = s }
